@@ -1,3 +1,4 @@
+import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { resolveRuntimePaths, resolveUnpackedPath } from '../src/main/runtimePaths';
@@ -29,16 +30,17 @@ describe('runtimePaths', () => {
   });
 
   it('resolves development paths relative to project root', () => {
+    const fakeRoot = path.resolve(os.tmpdir(), 'keyno-dev-root');
     const resolved = resolveRuntimePaths({
       isPackaged: false,
       resourcesPath: 'ignored',
-      mainDir: path.join('D:', 'Keyno', 'dist', 'main'),
+      mainDir: path.join(fakeRoot, 'dist', 'main'),
       platform: 'win32',
     });
 
-    expect(resolved.senseVoiceDir).toBe(path.join('D:', 'Keyno', 'models', 'sense-voice'));
+    expect(resolved.senseVoiceDir).toBe(path.join(fakeRoot, 'models', 'sense-voice'));
     expect(resolved.win32BridgeWorkerJs).toBe(
-      path.join('D:', 'Keyno', 'dist', 'main', 'win32BridgeWorker.js'),
+      path.join(fakeRoot, 'dist', 'main', 'win32BridgeWorker.js'),
     );
   });
 });
