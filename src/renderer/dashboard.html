@@ -1,0 +1,660 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Keyno — 本地语音精修输入</title>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --surface-muted: #f1f5f9;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --text-muted: #64748b;
+      --accent: #0f766e;
+      --accent-soft: rgba(15, 118, 110, 0.1);
+      --ok: #10b981;
+      --warn: #d97706;
+      --warn-bg: #fffbeb;
+      --err: #dc2626;
+      --err-bg: #fef2f2;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b0f17;
+        --surface: #131926;
+        --surface-muted: #1b2333;
+        --border: #253047;
+        --text: #f1f5f9;
+        --text-muted: #94a3b8;
+        --accent: #2dd4bf;
+        --accent-soft: rgba(45, 212, 191, 0.14);
+        --ok: #34d399;
+        --warn: #fbbf24;
+        --warn-bg: rgba(245, 158, 11, 0.12);
+        --err: #f87171;
+        --err-bg: rgba(239, 68, 68, 0.12);
+      }
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", sans-serif;
+      font-size: 14px;
+      line-height: 1.5;
+      padding: 20px 24px 32px;
+    }
+
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 18px;
+      gap: 12px;
+    }
+
+    .title-group h1 {
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+
+    .title-group p {
+      font-size: 12px;
+      color: var(--text-muted);
+      margin-top: 2px;
+    }
+
+    .header-actions {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    button {
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 500;
+      padding: 6px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      cursor: pointer;
+      transition: background 120ms ease, border-color 120ms ease, opacity 120ms ease;
+    }
+
+    button:hover:not(:disabled) {
+      background: var(--surface-muted);
+    }
+
+    button:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+
+    button.primary {
+      background: var(--accent);
+      color: #0b0f17;
+      border-color: transparent;
+      font-weight: 600;
+    }
+
+    button.primary:hover:not(:disabled) {
+      opacity: 0.9;
+      background: var(--accent);
+    }
+
+    button.danger {
+      color: var(--err);
+      border-color: rgba(239, 68, 68, 0.35);
+    }
+
+    .hidden {
+      display: none !important;
+    }
+
+    .banner {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 14px;
+      border-radius: 10px;
+      margin-bottom: 16px;
+      background: var(--warn-bg);
+      border: 1px solid rgba(245, 158, 11, 0.35);
+      color: var(--warn);
+      font-size: 13px;
+    }
+
+    .banner.visible {
+      display: flex;
+    }
+
+    .onboarding {
+      background: var(--surface);
+      border: 1.5px solid var(--accent);
+      border-radius: 14px;
+      padding: 18px 20px;
+      margin-bottom: 18px;
+    }
+
+    .onboarding-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 12px;
+    }
+
+    .onboarding-head h2 {
+      font-size: 16px;
+      font-weight: 700;
+    }
+
+    .onboarding-step {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      margin-bottom: 10px;
+    }
+
+    .onboarding-step h3 {
+      font-size: 13px;
+      font-weight: 600;
+      margin-bottom: 6px;
+    }
+
+    .onboarding-step p {
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .model-options {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      margin: 10px 0;
+    }
+
+    .model-option {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      padding: 10px 12px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--surface);
+      cursor: pointer;
+    }
+
+    .model-option strong {
+      display: block;
+      font-size: 13px;
+    }
+
+    .model-option span {
+      display: block;
+      font-size: 11px;
+      color: var(--text-muted);
+      margin-top: 2px;
+    }
+
+    .setup-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      margin-top: 10px;
+    }
+
+    .progress-wrap {
+      margin-top: 10px;
+    }
+
+    .progress-bar-bg {
+      width: 100%;
+      height: 8px;
+      border-radius: 999px;
+      background: var(--surface-muted);
+      overflow: hidden;
+      margin-bottom: 6px;
+    }
+
+    .progress-bar-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--accent);
+      transition: width 180ms ease;
+    }
+
+    .progress-text {
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .onboarding-footer {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      margin-top: 12px;
+    }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 16px;
+    }
+
+    .status-label {
+      font-size: 12px;
+      color: var(--text-muted);
+      margin-bottom: 6px;
+    }
+
+    .status-value {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 600;
+      font-size: 14px;
+    }
+
+    .dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--ok);
+      flex-shrink: 0;
+    }
+
+    .dot.warn { background: var(--warn); }
+    .dot.err { background: var(--err); }
+
+    .status-sub {
+      font-size: 11px;
+      color: var(--text-muted);
+      margin-top: 4px;
+      word-break: break-all;
+    }
+
+    .section {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+      margin-bottom: 16px;
+    }
+
+    .section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 12px;
+    }
+
+    .section-head h2 {
+      font-size: 15px;
+      font-weight: 600;
+    }
+
+    .prefs-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 16px 20px;
+      align-items: center;
+    }
+
+    .pref-item {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+    }
+
+    select, input[type="text"] {
+      font-family: inherit;
+      font-size: 13px;
+      padding: 6px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      outline: none;
+    }
+
+    select:focus, input[type="text"]:focus {
+      border-color: var(--accent);
+    }
+
+    .lexicon-form {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+
+    .lexicon-form input {
+      flex: 1;
+    }
+
+    .tags {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--accent-soft);
+      color: var(--text);
+      font-size: 12px;
+      border: 1px solid rgba(45, 212, 191, 0.25);
+    }
+
+    .tag button {
+      border: none;
+      background: transparent;
+      color: var(--text-muted);
+      padding: 0 2px;
+      font-size: 14px;
+      line-height: 1;
+    }
+
+    .tag button:hover {
+      color: var(--err);
+      background: transparent;
+    }
+
+    .history-list {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .history-empty {
+      text-align: center;
+      color: var(--text-muted);
+      padding: 28px 12px;
+      font-size: 13px;
+    }
+
+    .history-item {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      background: var(--bg);
+    }
+
+    .history-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      color: var(--text-muted);
+      margin-bottom: 8px;
+    }
+
+    .meta-badges {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+    }
+
+    .badge {
+      padding: 2px 7px;
+      border-radius: 6px;
+      background: var(--surface-muted);
+      color: var(--text);
+      font-weight: 500;
+    }
+
+    .history-cols {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+    }
+
+    .col-box {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .col-title {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-muted);
+      margin-bottom: 4px;
+    }
+
+    .col-text {
+      font-size: 13px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .col-actions {
+      display: flex;
+      justify-content: flex-end;
+    }
+
+    .col-actions button {
+      font-size: 11px;
+      padding: 3px 8px;
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div class="title-group">
+      <h1>Keyno</h1>
+      <p id="header-subtitle">100% 本地离线语音精修输入 · 主口述键 RightAlt（短按免提 / 长按松手即发 / Esc 取消）</p>
+    </div>
+    <div class="header-actions">
+      <button id="btn-open-wizard">环境向导</button>
+      <button id="btn-refresh">刷新状态</button>
+      <button id="btn-release-vram">立即释放显存</button>
+      <button id="btn-toggle-pause" class="primary">暂停热键接管</button>
+    </div>
+  </div>
+
+  <div id="conflict-banner" class="banner">
+    <span>⚠ 检测到原版 <strong>Typeless</strong> 正在后台运行，与热键存在冲突，建议退出原版或暂时暂停 Keyno 热键接管。</span>
+  </div>
+
+  <!-- First-run / Environment Onboarding Card -->
+  <div id="onboarding-card" class="onboarding hidden">
+    <div class="onboarding-head">
+      <h2>🚀 欢迎使用 Keyno — 快速上手与本地精修配置</h2>
+      <button id="btn-close-wizard">收起向导</button>
+    </div>
+
+    <div id="step-mac-perms" class="onboarding-step hidden">
+      <h3>步骤 1：授予 macOS 系统权限（必需）</h3>
+      <p id="mac-perm-desc">全局监听热键与自动粘贴需要开启「辅助功能」和「麦克风」权限。若使用 Fn（🌐）键时弹出表情或切换输入法，请在「系统设置 → 键盘 → 按下 🌐 键以」选「不执行任何操作」，或在下方偏好中改用右 Option 键。</p>
+      <div class="setup-actions">
+        <button id="btn-open-mac-ax">打开辅助功能设置</button>
+        <button id="btn-open-mac-mic">打开麦克风设置</button>
+        <button id="btn-recheck-mac">重新检测权限</button>
+      </div>
+    </div>
+
+    <div class="onboarding-step">
+      <h3>本地语音识别引擎（已内置 · 100% 离线）</h3>
+      <p id="wizard-asr-desc">SenseVoiceSmall INT8 已随安装包内置，无需下载即可完成中英混输原始转写。</p>
+    </div>
+
+    <div class="onboarding-step">
+      <h3>本地口语精修引擎（可选 · Ollama 驱动）</h3>
+      <p>安装本地 Ollama 与精修模型后，可自动剔除口水词、消解中途改口并按聊天/文档场景自动排版。若为无独显轻薄本，也可选轻量版或直接跳过。</p>
+      <div class="model-options">
+        <label class="model-option">
+          <input type="radio" name="wizard-model" value="qwen3:4b-instruct-2507-q4_K_M" checked />
+          <div>
+            <strong>Qwen3-4B 标准版（约 2.5 GB）</strong>
+            <span>精修效果最佳，推荐独显 PC 或 Apple Silicon Mac</span>
+          </div>
+        </label>
+        <label class="model-option">
+          <input type="radio" name="wizard-model" value="qwen2.5:1.5b" />
+          <div>
+            <strong>Qwen2.5-1.5B 轻量版（约 1.0 GB）</strong>
+            <span>体积小、内存占用低，适合无独显轻薄本或纯 CPU</span>
+          </div>
+        </label>
+      </div>
+
+      <div class="setup-actions">
+        <button id="btn-setup-ollama" class="primary">一键安装 Ollama 并拉取模型</button>
+        <button id="btn-cancel-setup" class="danger hidden">取消</button>
+      </div>
+
+      <div id="setup-progress-wrap" class="progress-wrap hidden">
+        <div class="progress-bar-bg">
+          <div id="setup-progress-fill" class="progress-bar-fill"></div>
+        </div>
+        <div id="setup-progress-text" class="progress-text">准备中…</div>
+      </div>
+    </div>
+
+    <div class="onboarding-step">
+      <h3>快捷键速查</h3>
+      <p id="wizard-hotkey-desc">按住 RightAlt 说话、松手自动上屏（按住口述）；轻按一下锁定持续录音，再按一下结束（免提长录）；录音中按 Esc 随时取消。</p>
+    </div>
+
+    <div class="onboarding-footer">
+      <button id="btn-skip-offline">暂不安装，先用离线转写</button>
+      <button id="btn-finish-wizard" class="primary">完成并开始使用</button>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <div class="status-label">语音识别引擎（CPU）</div>
+      <div class="status-value">
+        <span id="dot-asr" class="dot"></span>
+        <span id="txt-asr">检查中…</span>
+      </div>
+      <div id="sub-asr" class="status-sub">SenseVoiceSmall INT8</div>
+    </div>
+
+    <div class="card">
+      <div class="status-label">口语精修引擎</div>
+      <div class="status-value">
+        <span id="dot-ollama" class="dot"></span>
+        <span id="txt-ollama">检查中…</span>
+      </div>
+      <div id="sub-ollama" class="status-sub">Ollama · qwen3:4b-instruct-2507-q4_K_M</div>
+    </div>
+
+    <div class="card">
+      <div id="label-bridge" class="status-label">全局热键钩子</div>
+      <div class="status-value">
+        <span id="dot-bridge" class="dot"></span>
+        <span id="txt-bridge">检查中…</span>
+      </div>
+      <div id="sub-bridge" class="status-sub">RightAlt（不抢焦点）</div>
+    </div>
+  </div>
+
+  <div class="section">
+    <div class="section-head">
+      <h2>运行偏好</h2>
+    </div>
+    <div class="prefs-row">
+      <label class="pref-item">
+        <span>精修模式：</span>
+        <select id="select-polishing-mode">
+          <option value="ollama">本地模型精修（Ollama）</option>
+          <option value="offline_only">仅离线转写（基础去口水词）</option>
+        </select>
+      </label>
+
+      <label id="pref-model-wrap" class="pref-item">
+        <span>精修模型：</span>
+        <select id="select-ollama-model">
+          <option value="qwen3:4b-instruct-2507-q4_K_M">Qwen3-4B 标准版 (~2.5 GB)</option>
+          <option value="qwen2.5:1.5b">Qwen2.5-1.5B 轻量版 (~1.0 GB)</option>
+        </select>
+      </label>
+
+      <label id="pref-vram-wrap" class="pref-item">
+        <span>显存策略：</span>
+        <select id="select-vram">
+          <option value="15m">闲置 15 分钟自动释放（推荐）</option>
+          <option value="always">始终常驻 GPU</option>
+        </select>
+      </label>
+
+      <label id="pref-mac-key-wrap" class="pref-item hidden">
+        <span>macOS 触发键：</span>
+        <select id="select-mac-key">
+          <option value="fn">Fn (🌐 地球键 · 默认)</option>
+          <option value="rightOption">右 Option (⌥)</option>
+          <option value="rightCommand">右 Command (⌘)</option>
+        </select>
+      </label>
+
+      <label class="pref-item">
+        <input id="chk-auto-style" type="checkbox" />
+        <span>按焦点软件自动切换风格档位（聊天 / 文档）</span>
+      </label>
+
+      <label class="pref-item">
+        <input id="chk-startup" type="checkbox" />
+        <span>开机自启动</span>
+      </label>
+    </div>
+  </div>
+
+  <div class="section">
+    <div class="section-head">
+      <h2>个人术语词典（Personal Lexicon）</h2>
+    </div>
+    <form id="lexicon-form" class="lexicon-form">
+      <input id="lexicon-input" type="text" placeholder="输入专有名词、项目代号或代码标识符（如 Antigravity、useEffect）" />
+      <button type="submit" class="primary">添加术语</button>
+    </form>
+    <div id="lexicon-tags" class="tags"></div>
+  </div>
+
+  <div class="section">
+    <div class="section-head">
+      <h2>最近 20 条口述历史（精修 / 原稿对照）</h2>
+      <button id="btn-clear-history" class="danger">清空历史</button>
+    </div>
+    <div id="history-list" class="history-list">
+      <div class="history-empty">暂无口述记录。按下触发键说一句话试试吧！</div>
+    </div>
+  </div>
+
+  <script defer src="./dashboard.js"></script>
+</body>
+</html>

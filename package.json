@@ -1,0 +1,123 @@
+{
+  "name": "keyno",
+  "version": "0.1.0",
+  "description": "100% local offline voice dictation and utterance polishing tool for Windows & macOS (Apple Silicon)",
+  "private": true,
+  "main": "dist/main/index.js",
+  "author": "Keyno",
+  "scripts": {
+    "build:ts": "tsc -p tsconfig.renderer.json && tsc -p tsconfig.json && node scripts/copy-assets.mjs",
+    "build:mac-bridge": "node scripts/build-mac-bridge.mjs",
+    "build": "npm run build:ts",
+    "icon:gen": "node scripts/generate-icon.mjs",
+    "setup": "node scripts/setup-models.mjs",
+    "dev": "npm run build && electron dist/main/index.js",
+    "start": "electron dist/main/index.js",
+    "test": "vitest run",
+    "verify:pipeline": "npm run build:ts && node scripts/verify-pipeline.mjs",
+    "dist:dir": "npm run build && electron-builder --win --dir",
+    "dist:win": "npm run build && electron-builder --win nsis",
+    "dist:mac": "npm run build && npm run build:mac-bridge && electron-builder --mac dmg --arm64"
+  },
+  "dependencies": {
+    "koffi": "^3.5.1",
+    "sherpa-onnx-node": "latest"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "electron": "^35.2.0",
+    "electron-builder": "^26.0.12",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.2"
+  },
+  "build": {
+    "appId": "com.keyno.desktop",
+    "productName": "Keyno",
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "dist/**/*",
+      "!dist/native/**/*",
+      "package.json"
+    ],
+    "asar": true,
+    "asarUnpack": [
+      "dist/main/win32BridgeWorker.js",
+      "node_modules/koffi/**/*",
+      "node_modules/sherpa-onnx-node/**/*",
+      "node_modules/sherpa-onnx-win-x64/**/*",
+      "node_modules/sherpa-onnx-darwin-arm64/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": "models/sense-voice",
+        "to": "models/sense-voice",
+        "filter": [
+          "model.int8.onnx",
+          "tokens.txt"
+        ]
+      },
+      {
+        "from": "build",
+        "to": "assets",
+        "filter": [
+          "icon.ico",
+          "icon.png"
+        ]
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.ico",
+      "signAndEditExecutable": true
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "deleteAppDataOnUninstall": false,
+      "artifactName": "Keyno-Setup-${version}.exe"
+    },
+    "mac": {
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64"
+          ]
+        }
+      ],
+      "icon": "build/icon.png",
+      "category": "public.app-category.productivity",
+      "identity": null,
+      "hardenedRuntime": false,
+      "entitlements": "build/entitlements.mac.plist",
+      "entitlementsInherit": "build/entitlements.mac.plist",
+      "extraResources": [
+        {
+          "from": "dist/native",
+          "to": "native",
+          "filter": [
+            "mac-bridge"
+          ]
+        }
+      ],
+      "extendInfo": {
+        "NSMicrophoneUsageDescription": "Keyno 需要访问麦克风以进行本地离线语音口述转写。",
+        "NSAccessibilityUsageDescription": "Keyno 需要辅助功能权限以监听全局口述热键并将精修文本粘贴到当前输入框。"
+      },
+      "artifactName": "Keyno-${version}-${arch}.dmg"
+    }
+  }
+}

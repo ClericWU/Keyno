@@ -1,0 +1,97 @@
+name: Build & Release Keyno (Windows + macOS)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows Installer (x64 NSIS)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Download SenseVoiceSmall INT8 model
+        run: node scripts/download-asr-model.mjs
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Build Windows NSIS installer
+        run: npm run dist:win
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: keyno-windows-x64
+          path: release/*.exe
+
+  build-macos:
+    name: Build macOS Installer (Apple Silicon arm64 DMG)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Download SenseVoiceSmall INT8 model
+        run: node scripts/download-asr-model.mjs
+
+      - name: Compile native MacBridge.swift
+        run: npm run build:mac-bridge
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Build macOS arm64 DMG
+        run: npm run dist:mac
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: keyno-macos-arm64
+          path: release/*.dmg
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/keyno-windows-x64/*.exe
+            artifacts/keyno-macos-arm64/*.dmg
+          body: |
+            ## Keyno 安装说明
+
+            - **Windows**：下载 `Keyno-Setup-*.exe` 双击安装。如首次运行触发 Windows SmartScreen 提示，点击「更多信息 → 仍要运行」即可。
+            - **macOS (Apple Silicon M1/M2/M3/M4)**：下载 `Keyno-*-arm64.dmg` 将 Keyno 拖入「应用程序」文件夹。由于未购买商业公证，首次打开前请在终端执行一次：
+              ```bash
+              xattr -cr /Applications/Keyno.app
+              ```
+              打开后按应用内向导授予「辅助功能」与「麦克风」权限即可使用（默认热键 `Fn` 地球键，可在设置中切换为右 Option / 右 Command）。

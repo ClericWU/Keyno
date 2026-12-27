@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Keyno HUD</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      user-select: none;
+    }
+
+    html, body {
+      width: 100%;
+      height: 100%;
+      background: transparent;
+      overflow: hidden;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", sans-serif;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .capsule {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 10px 18px;
+      min-height: 46px;
+      max-width: 420px;
+      border-radius: 999px;
+      background: rgba(18, 22, 31, 0.92);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35), 0 2px 8px rgba(0, 0, 0, 0.25);
+      color: #f8fafc;
+      opacity: 0;
+      transform: translateY(10px) scale(0.96);
+      transition: opacity 160ms ease, transform 180ms cubic-bezier(0.22, 1, 0.36, 1), border-color 160ms ease;
+    }
+
+    .capsule.visible {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+    }
+
+    .capsule.warn {
+      border-color: rgba(245, 158, 11, 0.65);
+    }
+
+    .capsule.error {
+      border-color: rgba(239, 68, 68, 0.7);
+    }
+
+    .indicator {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: #10b981;
+      flex-shrink: 0;
+      transition: background 150ms ease;
+    }
+
+    .capsule.recording .indicator {
+      background: #ef4444;
+      box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.7);
+      animation: pulse-dot 1.2s infinite;
+    }
+
+    .capsule.processing .indicator {
+      width: 14px;
+      height: 14px;
+      background: transparent;
+      border: 2px solid rgba(56, 189, 248, 0.28);
+      border-top-color: #38bdf8;
+      animation: spin 0.75s linear infinite;
+    }
+
+    .capsule.warn .indicator {
+      background: #f59e0b;
+      animation: none;
+    }
+
+    .capsule.error .indicator {
+      background: #ef4444;
+      animation: none;
+    }
+
+    .bars {
+      display: none;
+      align-items: center;
+      gap: 3px;
+      height: 20px;
+      flex-shrink: 0;
+    }
+
+    .capsule.recording .bars {
+      display: flex;
+    }
+
+    .bar {
+      width: 3px;
+      height: 4px;
+      border-radius: 2px;
+      background: linear-gradient(180deg, #34d399 0%, #38bdf8 100%);
+      transition: height 60ms linear;
+    }
+
+    .label {
+      font-size: 13px;
+      font-weight: 500;
+      letter-spacing: 0.01em;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      color: #f1f5f9;
+    }
+
+    .hint {
+      font-size: 11px;
+      color: #94a3b8;
+      margin-left: 2px;
+      white-space: nowrap;
+    }
+
+    @keyframes pulse-dot {
+      0% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.65); }
+      70% { box-shadow: 0 0 0 7px rgba(239, 68, 68, 0); }
+      100% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0); }
+    }
+
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+  </style>
+</head>
+<body>
+  <div id="capsule" class="capsule">
+    <div class="indicator"></div>
+    <div id="bars" class="bars">
+      <div class="bar"></div>
+      <div class="bar"></div>
+      <div class="bar"></div>
+      <div class="bar"></div>
+      <div class="bar"></div>
+      <div class="bar"></div>
+      <div class="bar"></div>
+    </div>
+    <span id="label" class="label">聆听中</span>
+    <span id="hint" class="hint"></span>
+  </div>
+  <script defer src="./hud.js"></script>
+</body>
+</html>
