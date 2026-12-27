@@ -15,9 +15,9 @@
     "start": "electron dist/main/index.js",
     "test": "vitest run",
     "verify:pipeline": "npm run build:ts && node scripts/verify-pipeline.mjs",
-    "dist:dir": "npm run build && electron-builder --win --dir",
-    "dist:win": "npm run build && electron-builder --win nsis",
-    "dist:mac": "npm run build && npm run build:mac-bridge && electron-builder --mac dmg --arm64"
+    "dist:dir": "npm run build && electron-builder --win --dir --publish never",
+    "dist:win": "npm run build && electron-builder --win nsis --publish never",
+    "dist:mac": "npm run build && npm run build:mac-bridge && electron-builder --mac dmg --arm64 --publish never"
   },
   "dependencies": {
     "koffi": "^3.5.1",
