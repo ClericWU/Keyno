@@ -1,8 +1,8 @@
-# 采用本地 CPU 语音识别与 GPU 非思考小模型协同推理
+# Local CPU Speech Recognition Paired with a GPU Non-Thinking Small LLM
 
-为彻底摆脱商业订阅的每周字数配额并保证口述隐私不出本机，Keyno 放弃零显存占用的云端 API，全部在本机完成推理：使用运行于 CPU 的 `SenseVoiceSmall`（INT8 ONNX）负责原始转写，配合由 Ollama 托管在 RTX 5060（8GB 显存）上的非思考版 `Qwen3-4B-Instruct-2507` 负责口语精修，并在按下热键收音的同时触发后台显存预热、闲置 15 分钟自动卸载。这样既把 8GB 独显显存留给精修模型并消除 `<think>` 推理延迟，又兼顾了松手 0.5–0.8 秒内上屏与笔记本日常空闲零显存占用的平衡。
+To eliminate subscription word quotas and guarantee that spoken audio and transcripts never leave the user's machine, Keyno avoids cloud APIs and performs all inference locally: `SenseVoiceSmall` (INT8 ONNX) runs on the CPU for **Raw Transcript** generation, while a non-thinking `Qwen3-4B-Instruct-2507` model hosted by local Ollama runs on an 8GB-class consumer GPU (or Apple Silicon Unified Memory) for **Utterance Polishing**. Pressing the trigger key asynchronously warms up the polishing model while the user speaks, and idle sessions automatically unload VRAM after 15 minutes. This balances sub-second end-to-end paste latency (0.5–0.8s after key release) with zero idle VRAM usage on laptops.
 
 ## Considered Options
 
-- **云端免费/低价 API（BYOK）**：零显存负担但依赖外网与第三方平台配额策略，且语音数据需出境/上云。
-- **GPU 同时常驻 Whisper + 本地思考型大模型**：双模型抢占 8GB 显存，且带推理链（Thinking）的模型会把口述上屏延迟拉长到 3 秒以上，破坏输入心流。
+- **Free/Low-Cost Cloud APIs (BYOK)**: Zero local VRAM footprint, but requires internet connectivity, depends on third-party rate limits and pricing changes, and sends private voice transcripts off-device.
+- **Co-resident GPU Whisper + Thinking LLM**: Two GPU models compete for 8GB VRAM, and chain-of-thought (`<think>`) reasoning pushes end-to-end paste latency past 3 seconds, breaking dictation flow.

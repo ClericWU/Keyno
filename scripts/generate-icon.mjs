@@ -179,12 +179,10 @@ const entries = sizes.map((size) => ({
   png: encodePng(size, size, renderKeynoIconRgba(size)),
 }));
 
-const png256 = entries.find((e) => e.size === 256).png;
 const png512 = encodePng(512, 512, renderKeynoIconRgba(512));
 const ico = buildIco(entries);
 
 fs.writeFileSync(path.join(buildDir, 'icon.ico'), ico);
 fs.writeFileSync(path.join(buildDir, 'icon.png'), png512);
-fs.writeFileSync(path.join(buildDir, 'icon-256.png'), png256);
 
 console.log('[generate-icon] Generated build/icon.ico and build/icon.png');

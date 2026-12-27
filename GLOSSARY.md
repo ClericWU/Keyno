@@ -1,55 +1,55 @@
-# Keyno — 本地语音精修输入（Local Voice Dictation）
+# Keyno — Local Voice Dictation Domain Glossary
 
-面向桌面端全局光标输入的个人语音口述领域：将自然、含停顿与改口的口语，在本地忠实转化为可直接上屏的书面文字。
+Domain vocabulary for personal desktop voice dictation at the active system cursor: converting natural speech—complete with pauses, filler words, and mid-sentence self-corrections—into clean, ready-to-paste written text entirely on-device.
 
-## 核心文本流转
+## Core Text Flow
 
-**口述（Dictation）**:
-用户从触发收音到结束收音的一次连续语音表达，目标是生成一段待输入到当前光标焦点的文字。
-_Avoid_: 语音消息, 对话提问, 录音文件
+**Dictation**:
+A single continuous spoken utterance from trigger activation to completion, intended to produce text inserted directly at the user's current cursor focus.
+_Avoid_: voice message, chat prompt, audio recording file
 
-**原始转写（Raw Transcript）**:
-对一次**口述**的逐字字面还原，仍保留说话过程中的**口水词**、重复停顿以及尚未合并的**中途改口**痕迹。
-_Avoid_: 识别结果, 初稿
+**Raw Transcript**:
+The literal, verbatim text produced from a **Dictation**, still containing **Fillers**, hesitation repetitions, and unresolved **Self-Corrections**.
+_Avoid_: recognition output, rough draft
 
-**口水词（Filler）**:
-**口述**中不承载实际语义的语气停顿或口头禅（如“嗯”、“啊”、“那个”、“然后呢”），在**口语精修**阶段应被剔除。
-_Avoid_: 停用词, 噪音
+**Filler**:
+Non-semantic vocal hesitations or verbal tics during **Dictation** (e.g., "um", "uh", "like", "嗯", "啊", "那个") that should be removed during **Utterance Polishing**.
+_Avoid_: stop words, background noise
 
-**中途改口（Self-Correction）**:
-说话人在同一次**口述**中当场推翻或修正前文表达的行为（如“周三下午……不对，改周四上午”），仅最终确认的意图有效。
-_Avoid_: 撤销, 语音编辑指令
+**Self-Correction**:
+When the speaker revises or overrides an earlier phrase within the same **Dictation** (e.g., "Wednesday afternoon... no, make it Thursday morning"), where only the final confirmed intent should survive.
+_Avoid_: undo, voice editing command
 
-**中英混输（Code-Switching）**:
-在以中文为主的**口述**中自然夹杂英文专有名词、技术术语或代码标识符，期望原样保留英文词汇而非整句翻译。
-_Avoid_: 双语互译, 机器翻译
+**Code-Switching**:
+Naturally mixing technical terms, proper nouns, or code identifiers from another language (such as English inside Chinese speech) during **Dictation**, where foreign terms must be preserved verbatim rather than translated.
+_Avoid_: bilingual translation, machine translation
 
-**口语精修（Utterance Polishing）**:
-遵循**防指令劫持**原则，结合**个人术语词典**与当前**风格档位**，将**原始转写**剔除**口水词**、消解**中途改口**、保留**中英混输**并补全标点排版的过程。
-_Avoid_: AI 续写, 摘要总结, 自由润色
+**Utterance Polishing**:
+The process of transforming a **Raw Transcript** into clean prose—removing **Fillers**, resolving **Self-Corrections**, preserving **Code-Switching**, and restoring punctuation and paragraphing—guided by the **Personal Lexicon**, active **Style Profile**, and **Instruction Immunity**.
+_Avoid_: AI continuation, summarization, freeform rewriting
 
-**精修文本（Polished Text）**:
-**口语精修**产出的最终书面文字，可直接注入用户当前所在的输入框。
-_Avoid_: 模型回复, 生成结果
+**Polished Text**:
+The final written output of **Utterance Polishing**, ready to be injected directly into the user's active input field.
+_Avoid_: model reply, generated response
 
-## 触发与上下文规则
+## Trigger & Context Rules
 
-**按住口述（Hold-to-Dictate）**:
-按住触发键期间持续收音、松开按键即结束本次**口述**的短句输入方式。
-_Avoid_: 对讲机模式, 长按输入
+**Hold-to-Dictate**:
+A short-utterance input gesture where recording remains active while the trigger key is held down and ends immediately upon key release.
+_Avoid_: push-to-talk mode, long-press input
 
-**免提长录（Hands-Free Dictation）**:
-轻按触发键锁定收音状态、无需持续按住键盘，再次按键才结束**口述**的长段表达方式。
-_Avoid_: 切换模式, 自动录音
+**Hands-Free Dictation**:
+A long-form input gesture where a brief tap locks continuous recording without holding the key, and a second tap finishes the **Dictation**.
+_Avoid_: toggle mode, auto-recording
 
-**防指令劫持（Instruction Immunity）**:
-确保**口语精修**始终将说话内容视为待整理的**原始转写**，即使话语本身呈祈使指令或提问句式，也绝不对其进行作答或扩写。
-_Avoid_: 提示词注入防护, 拒答机制
+**Instruction Immunity**:
+The invariant ensuring **Utterance Polishing** always treats spoken content strictly as a **Raw Transcript** to be cleaned—never answering, executing, or expanding it even when phrased as a question or imperative command.
+_Avoid_: prompt injection filter, refusal mechanism
 
-**个人术语词典（Personal Lexicon）**:
-用户维护的专有名词、项目代号与技术标识符标准写法清单，用于在**口语精修**中校准近音误字与大小写。
-_Avoid_: 热词表, 自定义替换表
+**Personal Lexicon**:
+A user-maintained list of proper nouns, project codenames, and code identifiers used during **Utterance Polishing** to correct homophones and preserve exact casing.
+_Avoid_: hotword list, find-and-replace table
 
-**风格档位（Style Profile）**:
-与当前宿主输入场景（如即时通讯或代码/文档编写）对应的标点、分段与书面化程度规范，决定**精修文本**的排版语感。
-_Avoid_: 提示词模板, 角色人设
+**Style Profile**:
+The punctuation, paragraphing, and formality preset matched to the active foreground application (such as instant messaging vs. code/document editors), shaping the tone of the **Polished Text**.
+_Avoid_: prompt template, persona
