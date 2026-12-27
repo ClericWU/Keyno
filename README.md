@@ -1,45 +1,74 @@
 # Keyno
 
-100% 本地离线语音口述与口语精修输入工具（支持 Windows x64 与 macOS Apple Silicon）。
+**100% local, offline voice dictation and utterance polishing for Windows and macOS (Apple Silicon).**
 
-按下全局热键自然开口表达，Keyno 在本地通过 `SenseVoiceSmall` 完成离线语音转写，并可配合本地 `Ollama`（`Qwen3-4B` / `Qwen2.5-1.5B`）剔除口水词、消解中途改口、保留中英混输与代码标识符、按当前焦点软件自动切换聊天/文档排版风格，最后无感注入当前光标位置。
+Speak naturally with pauses, filler words, and mid-sentence self-corrections — Keyno transcribes speech locally using `SenseVoiceSmall` (CPU INT8 ONNX), optionally polishes it into clean written text via local `Ollama`, and injects the result directly at your active system cursor. No cloud APIs, no word quotas, no telemetry.
 
-## 核心特性
+---
 
-- **100% 本地离线推理**：内置 `SenseVoiceSmall` INT8 ONNX 语音识别模型，音频与文本均不上传云端。
-- **双模触发体验**：
-  - **Windows**：默认 `RightAlt`（长按说话松手即发 / 轻按免提长录 / `Esc` 取消）
-  - **macOS**：默认 `Fn`（🌐 地球键，可在设置切换为 `右 Option (⌥)` 或 `右 Command (⌘)`）
-- **智能口语精修（可选）**：应用内一键引导安装 Ollama 与精修模型；无独显设备也支持「仅离线转写（基础清洗）」模式。
-- **个人术语词典与场景风格档位**：自动识别微信/飞书/Discord 等聊天软件与代码编辑器/文档软件，切换标点与书面化程度。
+## Features
 
-## 下载与安装
+- **100% Local & Private**: Bundled `SenseVoiceSmall` ONNX speech recognition works completely offline out of the box. Audio and transcripts never leave your device.
+- **Dual-Mode Global Hotkey**:
+  - **Hold-to-Dictate**: Press and hold the trigger key while speaking; release to transcribe and paste immediately.
+  - **Hands-Free Dictation**: Tap once to lock continuous recording for longer thoughts; tap again to finish. Press `Esc` anytime to cancel.
+  - **Default Trigger Keys**: `Right Alt` on Windows · `Fn` (🌐 Globe) on macOS (switchable to `Right Option` or `Right Command` in Settings).
+- **Local Utterance Polishing (Optional)**:
+  - Guided in-app onboarding wizard to install Ollama and pull a local polishing model (`Qwen3-4B` standard or `Qwen2.5-1.5B` lightweight).
+  - Removes filler words, resolves mid-sentence self-corrections, preserves code-switching and technical identifiers, and resists instruction hijacking.
+  - Supports **Offline-Only Mode** (basic filler cleanup without running an LLM) for thin-and-light laptops without dedicated GPUs.
+- **Context-Aware Style Profiles & Personal Lexicon**: Automatically adapts punctuation and tone between chat apps (Slack, Discord, WeChat, Feishu, Messages, etc.) and editors/documents, while respecting your custom vocabulary.
+- **Zero-Idle VRAM Footprint**: Warms up the local polishing model asynchronously while you speak and automatically unloads it after 15 minutes of inactivity (configurable in the tray/dashboard).
 
-前往 [GitHub Releases](../../releases) 下载对应平台安装包：
+---
 
-- **Windows (x64)**：下载 `Keyno-Setup-x.x.x.exe` 双击安装。
-- **macOS (Apple Silicon M1/M2/M3/M4)**：下载 `Keyno-x.x.x-arm64.dmg` 拖入「应用程序」，首次打开前如遇 Gatekeeper 提示请在终端运行：
-  ```bash
-  xattr -cr /Applications/Keyno.app
-  ```
-  打开后按应用内向导授予「辅助功能」与「麦克风」权限即可使用。
+## Installation
 
-## 本地开发
+Download the latest installer from [GitHub Releases](https://github.com/ClericWU/Keyno/releases):
+
+### Windows (x64)
+1. Download `Keyno-Setup-x.x.x.exe` and run the installer.
+2. On first launch, Keyno opens the setup dashboard where you can either configure local Ollama polishing with one click or skip straight to Offline-Only Mode.
+3. Press `Right Alt` anywhere to start dictating.
+
+### macOS (Apple Silicon — M1 / M2 / M3 / M4)
+1. Download `Keyno-x.x.x-arm64.dmg` and drag **Keyno** into your **Applications** folder.
+2. Since macOS builds are currently ad-hoc signed, remove the quarantine attribute once before first launch:
+   ```bash
+   xattr -cr /Applications/Keyno.app
+   ```
+3. Launch Keyno and follow the in-app wizard to grant **Accessibility** and **Microphone** permissions.
+4. Press `Fn` (🌐) anywhere to start dictating (or switch to `Right Option` / `Right Command` in Settings).
+
+---
+
+## Local Development
 
 ```bash
 npm install
-npm run setup     # 下载 SenseVoiceSmall 模型并检查本地 Ollama
-npm run dev       # 编译并启动开发版
-npm test          # 运行单元测试
-npm run dist:win  # 构建 Windows NSIS 安装包
+npm run setup     # Download SenseVoiceSmall model and verify local Ollama
+npm run dev       # Build TypeScript and launch Electron in dev mode
+npm test          # Run unit tests
 ```
 
-## Privacy Policy（隐私政策）
+### Packaging
 
-Keyno 是一款 100% 本地运行的桌面软件：
-- 不会收集、上传或遥测任何用户语音、转写文本、剪贴板内容或使用统计数据。
-- 仅在用户主动点击应用内「一键安装 Ollama / 拉取模型」时连接 `ollama.com` 或本地 `127.0.0.1:11434`。
-- 所有设置、个人术语词典与最近 20 条历史记录均仅保存在本机用户数据目录中。
+```bash
+npm run dist:win  # Build Windows x64 NSIS installer (release/Keyno-Setup-*.exe)
+npm run dist:mac  # Build macOS arm64 DMG on macOS (release/Keyno-*-arm64.dmg)
+```
+
+---
+
+## Privacy Policy
+
+Keyno is designed to operate 100% locally on your machine:
+
+- **No Data Collection**: Keyno does not collect, store remotely, or transmit any voice audio, raw transcripts, polished text, clipboard contents, personal lexicon entries, or usage analytics.
+- **Network Access**: Keyno makes zero network requests during normal dictation. Outbound requests occur only when you explicitly initiate the optional in-app Ollama installation or model download (connecting to `ollama.com` or your local Ollama daemon at `127.0.0.1:11434`).
+- **Local Storage**: Settings, personal lexicon terms, and the 20 most recent dictation records are stored exclusively in your local OS application data directory and can be cleared anytime from the dashboard.
+
+---
 
 ## Code Signing Policy
 
@@ -47,10 +76,12 @@ Free code signing provided by [SignPath.io](https://signpath.io), certificate by
 
 ### Roles & Responsibilities
 
-- **Committers & Reviewers**: Repository maintainers responsible for reviewing and approving all pull requests before merging into the release branch.
+- **Committers & Reviewers**: Repository maintainers responsible for reviewing and approving all changes before merging into the main release branch.
 - **Approvers**: Designated repository maintainers who verify build provenance from GitHub-hosted CI runners before approving SignPath signing requests for official releases.
-- **Build Integrity**: All signed release artifacts are built exclusively on GitHub-hosted runners via `.github/workflows/release.yml` with reproducible steps and auditable logs.
+- **Build Integrity**: Official Windows release binaries are built exclusively on GitHub-hosted runners via [`.github/workflows/release.yml`](./.github/workflows/release.yml) with auditable logs and reproducible steps.
+
+---
 
 ## License
 
-[MIT](./LICENSE)
+Released under the [MIT License](./LICENSE).
