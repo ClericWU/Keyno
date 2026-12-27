@@ -13,6 +13,9 @@ jobs:
   build-windows:
     name: Build Windows Installer (x64 NSIS)
     runs-on: windows-latest
+    outputs:
+      unsigned-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
+      signed: ${{ steps.check-signpath.outputs.enabled }}
     steps:
       - uses: actions/checkout@v4
 
@@ -33,11 +36,44 @@ jobs:
       - name: Build Windows NSIS installer
         run: npm run dist:win
 
-      - name: Upload Windows artifact
+      - name: Upload unsigned Windows installer
+        id: upload-unsigned
+        uses: actions/upload-artifact@v4
+        with:
+          name: keyno-windows-x64-unsigned
+          path: release/Keyno-Setup-*.exe
+
+      - name: Check SignPath configuration
+        id: check-signpath
+        shell: pwsh
+        env:
+          SIGNPATH_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORG: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+        run: |
+          if ($env:SIGNPATH_TOKEN -and $env:SIGNPATH_ORG) {
+            "enabled=true" >> $env:GITHUB_OUTPUT
+          } else {
+            "enabled=false" >> $env:GITHUB_OUTPUT
+          }
+
+      - name: Submit signing request to SignPath.io
+        if: steps.check-signpath.outputs.enabled == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'keyno' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          github-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: release/signed
+
+      - name: Upload final Windows installer
         uses: actions/upload-artifact@v4
         with:
           name: keyno-windows-x64
-          path: release/*.exe
+          path: |
+            ${{ steps.check-signpath.outputs.enabled == 'true' && 'release/signed/*.exe' || 'release/Keyno-Setup-*.exe' }}
 
   build-macos:
     name: Build macOS Installer (Apple Silicon arm64 DMG)
@@ -89,8 +125,9 @@ jobs:
           body: |
             ## Keyno 安装说明
 
-            - **Windows**：下载 `Keyno-Setup-*.exe` 双击安装。如首次运行触发 Windows SmartScreen 提示，点击「更多信息 → 仍要运行」即可。
-            - **macOS (Apple Silicon M1/M2/M3/M4)**：下载 `Keyno-*-arm64.dmg` 将 Keyno 拖入「应用程序」文件夹。由于未购买商业公证，首次打开前请在终端执行一次：
+            - **Windows (x64)**：下载 `Keyno-Setup-*.exe` 双击安装。
+              *(Free code signing provided by SignPath.io, certificate by SignPath Foundation.)*
+            - **macOS (Apple Silicon M1/M2/M3/M4)**：下载 `Keyno-*-arm64.dmg` 将 Keyno 拖入「应用程序」文件夹。首次打开前请在终端执行一次：
               ```bash
               xattr -cr /Applications/Keyno.app
               ```
