@@ -73,14 +73,18 @@ function main() {
   }
 
   if (process.platform === 'win32') {
+    // Strip inherited PSModulePath (e.g. from pwsh in GitHub Actions) so Windows PowerShell 5.1
+    // cleanly loads its own Microsoft.PowerShell.Security module.
+    const cleanEnv = { ...process.env };
+    delete cleanEnv.PSModulePath;
     const sigOut = execFileSync(
-      'powershell',
+      'powershell.exe',
       [
         '-NoProfile',
         '-Command',
         `(Get-AuthenticodeSignature -FilePath '${artifactPath.replace(/'/g, "''")}').Status.ToString()`,
       ],
-      { encoding: 'utf8' },
+      { encoding: 'utf8', env: cleanEnv },
     ).trim();
     console.log(`[verify-release] Windows Authenticode Status: ${sigOut}`);
     if (requireSigned && sigOut !== 'Valid') {
