@@ -2,5 +2,6 @@ node_modules/
 dist/
 models/
 release/
+release-portable/
 *.log
 .DS_Store
