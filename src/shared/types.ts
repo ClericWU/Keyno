@@ -17,21 +17,78 @@ export type DictationPhase =
   | 'polishing'
   | 'injecting';
 
+export interface TargetContext {
+  pid: number;
+  windowId: string;
+  focusControlId?: string;
+  processName: string;
+  bundleId?: string;
+  windowTitle?: string;
+}
+
 export interface ForegroundAppInfo {
   processName: string;
   windowTitle: string;
+  pid?: number;
+  windowId?: string;
+  focusControlId?: string;
+  bundleId?: string;
+}
+
+export type InjectionOutcome = 'sent' | 'not_sent' | 'uncertain';
+
+export type HistoryDisplayOutcome = InjectionOutcome | 'legacy';
+
+export interface InjectionResult {
+  outcome: InjectionOutcome;
+  reason?: string;
+  pasteRequestId?: string;
+  cleanupError?: string;
+}
+
+export type FallbackReason =
+  | 'timeout'
+  | 'model_missing'
+  | 'ollama_unreachable'
+  | 'validation_failed'
+  | 'context_budget_exceeded'
+  | 'http_error'
+  | 'unknown';
+
+export interface LexiconEntry {
+  term: string;
+  aliases: string[];
+}
+
+export interface RecoverableResult {
+  id: string;
+  createdAt: string;
+  expiresAt: string;
+  appName: string;
+  styleProfile: StyleProfile;
+  rawTranscript: string;
+  polishedText: string;
+  outcome: InjectionOutcome;
+  reason?: string;
+  usedFallback?: boolean;
+  fallbackReason?: FallbackReason;
 }
 
 export interface DictationRecord {
   id: string;
   createdAt: string;
   appName: string;
-  windowTitle: string;
+  windowTitle?: string;
   styleProfile: StyleProfile;
   rawTranscript: string;
   polishedText: string;
   durationMs: number;
+  speakingDurationMs?: number;
+  processingDurationMs?: number;
   usedFallback?: boolean;
+  fallbackReason?: FallbackReason;
+  injectionOutcome?: InjectionOutcome;
+  injectionReason?: string;
 }
 
 export interface OllamaModelPreset {
@@ -83,7 +140,10 @@ export interface KeynoSettings {
   ollamaModel: string; // default 'qwen3:4b-instruct-2507-q4_K_M'
   launchAtStartup: boolean; // default false
   onboardingCompleted: boolean; // default false
-  personalLexicon: string[];
+  saveHistory?: boolean; // default true (Phase 2)
+  audioInputDeviceId?: string | null; // default null (Phase 4)
+  maxDictationSeconds?: number; // default 120 (Phase 4)
+  personalLexicon: LexiconEntry[];
 }
 
 export interface RuntimeStatus {
@@ -107,21 +167,36 @@ export interface HudStatePayload {
   message?: string;
   level?: 'info' | 'warn' | 'error';
   visible: boolean;
+  triggerLabel?: string;
+  modelLabel?: string;
+  countdownSeconds?: number | null;
 }
 
 export interface DashboardSnapshot {
   settings: KeynoSettings;
   history: DictationRecord[];
   status: RuntimeStatus;
+  triggerLabel?: string;
+  modelLabel?: string;
+  recoverableResult?: RecoverableResult | null;
+}
+
+export interface HudStartCapturePayload {
+  sessionId: string;
+  deviceId?: string | null;
+  maxDurationMs?: number;
 }
 
 export interface HudBridgeApi {
   onState: (cb: (payload: HudStatePayload) => void) => void;
-  onStartCapture: (cb: () => void) => void;
-  onStopCapture: (cb: () => void) => void;
-  onCancelCapture: (cb: () => void) => void;
-  sendAudioResult: (samples: Float32Array, sampleRate: number) => void;
-  sendAudioError: (message: string) => void;
+  onStartCapture: (cb: (payload?: HudStartCapturePayload) => void) => void;
+  onStopCapture: (cb: (sessionId?: string) => void) => void;
+  onCancelCapture: (cb: (sessionId?: string) => void) => void;
+  sendHudReady?: () => void;
+  sendCaptureReady?: (sessionId: string) => void;
+  sendMaxDurationReached?: (sessionId: string) => void;
+  sendAudioResult: (samples: Float32Array, sampleRate: number, sessionId?: string) => void;
+  sendAudioError: (message: string, sessionId?: string) => void;
 }
 
 export interface DashboardBridgeApi {
@@ -131,10 +206,16 @@ export interface DashboardBridgeApi {
   updateSettings: (partial: Partial<KeynoSettings>) => Promise<DashboardSnapshot>;
   addLexiconTerm: (term: string) => Promise<DashboardSnapshot>;
   removeLexiconTerm: (term: string) => Promise<DashboardSnapshot>;
+  addLexiconAlias?: (term: string, alias: string) => Promise<{ ok: boolean; error?: string; snapshot: DashboardSnapshot }>;
+  removeLexiconAlias?: (term: string, alias: string) => Promise<DashboardSnapshot>;
+  setSelfTestActive?: (active: boolean) => Promise<void>;
+  testTranscribe?: (samples: Float32Array, sampleRate: number) => Promise<{ ok: boolean; text: string; message?: string }>;
   togglePaused: () => Promise<DashboardSnapshot>;
   releaseVram: () => Promise<{ ok: boolean; snapshot: DashboardSnapshot }>;
   refreshStatus: () => Promise<DashboardSnapshot>;
   copyText: (text: string) => Promise<void>;
+  copyLastResult?: (kind: 'polished' | 'raw') => Promise<boolean>;
+  deleteHistoryRecord?: (id: string) => Promise<DashboardSnapshot>;
   clearHistory: () => Promise<DashboardSnapshot>;
   setupOllamaAndModel: (model: string) => Promise<{ ok: boolean; error?: string; snapshot: DashboardSnapshot }>;
   cancelSetup: () => Promise<void>;
@@ -154,14 +235,17 @@ export const DEFAULT_SETTINGS: KeynoSettings = {
   ollamaModel: 'qwen3:4b-instruct-2507-q4_K_M',
   launchAtStartup: false,
   onboardingCompleted: false,
+  saveHistory: true,
+  audioInputDeviceId: null,
+  maxDictationSeconds: 120,
   personalLexicon: [
-    'Keyno',
-    'Typeless',
-    'Antigravity',
-    'SenseVoice',
-    'Qwen3',
-    'TypeScript',
-    'Electron',
-    'useEffect',
+    { term: 'Keyno', aliases: [] },
+    { term: 'Typeless', aliases: [] },
+    { term: 'Antigravity', aliases: [] },
+    { term: 'SenseVoice', aliases: [] },
+    { term: 'Qwen3', aliases: [] },
+    { term: 'TypeScript', aliases: [] },
+    { term: 'Electron', aliases: [] },
+    { term: 'useEffect', aliases: ['use effect'] },
   ],
 };

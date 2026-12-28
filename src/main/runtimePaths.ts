@@ -12,6 +12,7 @@ export interface ResolvedRuntimePaths {
   projectRoot: string;
   senseVoiceDir: string;
   win32BridgeWorkerJs: string;
+  asrWorkerJs: string;
   macBridgeBinary: string;
   rendererDir: string;
   preloadDir: string;
@@ -35,6 +36,11 @@ export function resolveRuntimePaths(ctx: RuntimePathContext): ResolvedRuntimePat
   const win32BridgeWorkerJs = ctx.isPackaged
     ? resolveUnpackedPath(rawWorkerPath)
     : rawWorkerPath;
+
+  const rawAsrWorkerPath = path.join(ctx.mainDir, 'pipeline', 'asrWorker.js');
+  const asrWorkerJs = ctx.isPackaged
+    ? resolveUnpackedPath(rawAsrWorkerPath)
+    : rawAsrWorkerPath;
 
   const macBridgeBinary = ctx.isPackaged
     ? path.join(ctx.resourcesPath, 'native', 'mac-bridge')
@@ -66,6 +72,7 @@ export function resolveRuntimePaths(ctx: RuntimePathContext): ResolvedRuntimePat
     projectRoot,
     senseVoiceDir,
     win32BridgeWorkerJs,
+    asrWorkerJs,
     macBridgeBinary,
     rendererDir,
     preloadDir,

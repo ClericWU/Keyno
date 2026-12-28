@@ -46,9 +46,10 @@ Download the latest installer from [GitHub Releases](https://github.com/ClericWU
 
 ```bash
 npm install
-npm run setup     # Download SenseVoiceSmall model and verify local Ollama
-npm run dev       # Build TypeScript and launch Electron in dev mode
-npm test          # Run unit tests
+npm run setup          # Cross-platform offline base setup: downloads SenseVoiceSmall (and compiles mac-bridge on macOS)
+npm run setup:ollama   # Optional: CLI setup for local Ollama polishing model
+npm run dev            # Builds TypeScript (and mac-bridge on macOS) and launches Electron in dev mode
+npm test               # Runs deterministic unit tests
 ```
 
 ### Packaging
@@ -65,8 +66,9 @@ npm run dist:mac  # Build macOS arm64 DMG on macOS (release/Keyno-*-arm64.dmg)
 Keyno is designed to operate 100% locally on your machine:
 
 - **No Data Collection**: Keyno does not collect, store remotely, or transmit any voice audio, raw transcripts, polished text, clipboard contents, personal lexicon entries, or usage analytics.
-- **Network Access**: Keyno makes zero network requests during normal dictation. Outbound requests occur only when you explicitly initiate the optional in-app Ollama installation or model download (connecting to `ollama.com` or your local Ollama daemon at `127.0.0.1:11434`).
-- **Local Storage**: Settings, personal lexicon terms, and the 20 most recent dictation records are stored exclusively in your local OS application data directory and can be cleared anytime from the dashboard.
+- **Local Loopback Calls**: When **Local Model Polishing (Ollama)** is enabled, Keyno communicates exclusively with your local loopback Ollama daemon (`http://127.0.0.1:11434`, `localhost`, or `[::1]`; remote hosts and HTTP redirects are rejected) for health checks, VRAM warmup, and utterance polishing. In **Offline-Only Mode**, Keyno makes zero automatic Ollama probes or warmup requests.
+- **User-Initiated Downloads**: Outbound internet requests occur only when you explicitly click the in-app **Install Ollama & Pull Model** button (connecting to `ollama.com` or instructing local Ollama to pull the selected model).
+- **Local Storage**: Settings, personal lexicon entries, and (when history saving is enabled) the 20 most recent dictation records are stored exclusively in your local OS application data directory. New records do not store window titles; when history saving is disabled, only the latest recoverable result is kept in memory (cleared after 5 minutes, on manual clear, or on exit).
 
 ---
 

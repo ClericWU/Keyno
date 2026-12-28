@@ -2,6 +2,12 @@ name: Build & Release Keyno (Windows + macOS)
 
 on:
   workflow_dispatch:
+    inputs:
+      allow_unsigned:
+        description: 'Allow unsigned Windows test artifact (never published to GitHub Releases)'
+        required: false
+        default: false
+        type: boolean
   push:
     tags:
       - 'v*'
@@ -14,7 +20,6 @@ jobs:
     name: Build Windows Installer (x64 NSIS)
     runs-on: windows-latest
     outputs:
-      unsigned-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
       signed: ${{ steps.check-signpath.outputs.enabled }}
     steps:
       - uses: actions/checkout@v4
@@ -49,11 +54,20 @@ jobs:
         env:
           SIGNPATH_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
           SIGNPATH_ORG: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          IS_TAG_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push' }}
+          ALLOW_UNSIGNED: ${{ inputs.allow_unsigned == true }}
         run: |
           if ($env:SIGNPATH_TOKEN -and $env:SIGNPATH_ORG) {
             "enabled=true" >> $env:GITHUB_OUTPUT
-          } else {
+          } elseif ($env:IS_TAG_RELEASE -eq 'true') {
+            Write-Error "Official tag release requires SignPath signing configuration (SIGNPATH_API_TOKEN & SIGNPATH_ORGANIZATION_ID)."
+            exit 1
+          } elseif ($env:ALLOW_UNSIGNED -eq 'true') {
+            Write-Warning "Running unsigned Windows test build (workflow_dispatch allow_unsigned=true). Will NOT publish to GitHub Releases."
             "enabled=false" >> $env:GITHUB_OUTPUT
+          } else {
+            Write-Error "SignPath configuration missing. Pass allow_unsigned=true on workflow_dispatch to produce an unsigned test artifact."
+            exit 1
           }
 
       - name: Submit signing request to SignPath.io
@@ -68,12 +82,43 @@ jobs:
           wait-for-completion: true
           output-artifact-directory: release/signed
 
-      - name: Upload final Windows installer
+      - name: Verify final Windows installer (signature, checksum, unpacked worker & model)
+        shell: pwsh
+        env:
+          SIGNED: ${{ steps.check-signpath.outputs.enabled }}
+        run: |
+          $exe = if ($env:SIGNED -eq 'true') {
+            Get-ChildItem -Path release/signed -Filter "*.exe" | Select-Object -First 1
+          } else {
+            Get-ChildItem -Path release -Filter "Keyno-Setup-*.exe" | Select-Object -First 1
+          }
+          if (-not $exe) {
+            Write-Error "Expected final Windows installer EXE not found."
+            exit 1
+          }
+          $verifyArgs = @("scripts/verify-release-artifact.mjs", "--artifact", $exe.FullName, "--unpacked-dir", "release/win-unpacked", "--checksum-out", "$($exe.FullName).sha256")
+          if ($env:SIGNED -eq 'true') {
+            $verifyArgs += "--require-signed"
+          }
+          node @verifyArgs
+
+      - name: Upload final signed Windows installer
+        if: steps.check-signpath.outputs.enabled == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: keyno-windows-x64
           path: |
-            ${{ steps.check-signpath.outputs.enabled == 'true' && 'release/signed/*.exe' || 'release/Keyno-Setup-*.exe' }}
+            release/signed/*.exe
+            release/signed/*.sha256
+
+      - name: Upload unsigned Windows test artifact (NOT for release)
+        if: steps.check-signpath.outputs.enabled != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: keyno-windows-x64-unsigned-test
+          path: |
+            release/Keyno-Setup-*.exe
+            release/Keyno-Setup-*.sha256
 
   build-macos:
     name: Build macOS Installer (Apple Silicon arm64 DMG)
@@ -92,8 +137,8 @@ jobs:
       - name: Download SenseVoiceSmall INT8 model
         run: node scripts/download-asr-model.mjs
 
-      - name: Compile native MacBridge.swift
-        run: npm run build:mac-bridge
+      - name: Build TypeScript & native MacBridge.swift
+        run: npm run build
 
       - name: Run unit tests
         run: npm test
@@ -101,14 +146,22 @@ jobs:
       - name: Build macOS arm64 DMG
         run: npm run dist:mac
 
+      - name: Verify macOS artifact (arm64, mac-bridge executable, unpacked worker & model)
+        run: |
+          DMG=$(ls release/*.dmg | head -n 1)
+          node scripts/verify-release-artifact.mjs --artifact "$DMG" --unpacked-dir release/mac-arm64 --checksum-out "${DMG}.sha256"
+
       - name: Upload macOS artifact
         uses: actions/upload-artifact@v4
         with:
           name: keyno-macos-arm64
-          path: release/*.dmg
+          path: |
+            release/*.dmg
+            release/*.sha256
 
   publish-release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    # Strictly publish ONLY on tag push events with verified signed Windows artifact
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.build-windows.outputs.signed == 'true'
     needs: [build-windows, build-macos]
     runs-on: ubuntu-latest
     steps:
@@ -121,13 +174,15 @@ jobs:
         with:
           files: |
             artifacts/keyno-windows-x64/*.exe
+            artifacts/keyno-windows-x64/*.sha256
             artifacts/keyno-macos-arm64/*.dmg
+            artifacts/keyno-macos-arm64/*.sha256
           body: |
             ## Keyno 安装说明
 
-            - **Windows (x64)**：下载 `Keyno-Setup-*.exe` 双击安装。
-              *(Free code signing provided by SignPath.io, certificate by SignPath Foundation.)*
-            - **macOS (Apple Silicon M1/M2/M3/M4)**：下载 `Keyno-*-arm64.dmg` 将 Keyno 拖入「应用程序」文件夹。首次打开前请在终端执行一次：
+            - **Windows (x64 · 已签名)**：下载 `Keyno-Setup-*.exe` 双击安装（附 `.sha256` 校验和）。
+              *(Free code signing provided by SignPath.io, certificate by SignPath Foundation; verified via Authenticode before release.)*
+            - **macOS (Apple Silicon M1/M2/M3/M4 · 未签名测试/社区构建)**：下载 `Keyno-*-arm64.dmg` 将 Keyno 拖入「应用程序」文件夹（附 `.sha256` 校验和）。当前版本未配置 Apple Developer ID 签名，首次打开前请在终端执行一次：
               ```bash
               xattr -cr /Applications/Keyno.app
               ```

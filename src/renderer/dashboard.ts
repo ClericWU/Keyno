@@ -58,17 +58,44 @@ const prefModelWrap = document.getElementById('pref-model-wrap') as HTMLLabelEle
 const prefVramWrap = document.getElementById('pref-vram-wrap') as HTMLLabelElement;
 const prefMacKeyWrap = document.getElementById('pref-mac-key-wrap') as HTMLLabelElement;
 const selectMacKey = document.getElementById('select-mac-key') as HTMLSelectElement;
+const selectAudioDevice = document.getElementById('select-audio-device') as HTMLSelectElement;
+const selectWizardMic = document.getElementById('select-wizard-mic') as HTMLSelectElement;
+const btnRefreshMics = document.getElementById('btn-refresh-mics') as HTMLButtonElement;
+const btnMicTest = document.getElementById('btn-mic-test') as HTMLButtonElement;
+const micLevelFill = document.getElementById('mic-level-fill') as HTMLDivElement;
+const micTestPreview = document.getElementById('mic-test-preview') as HTMLDivElement;
+const wizardMicStatus = document.getElementById('wizard-mic-status') as HTMLParagraphElement;
 const selectVram = document.getElementById('select-vram') as HTMLSelectElement;
 const chkAutoStyle = document.getElementById('chk-auto-style') as HTMLInputElement;
 const chkStartup = document.getElementById('chk-startup') as HTMLInputElement;
+const chkSaveHistory = document.getElementById('chk-save-history') as HTMLInputElement;
+
+const recoverableSection = document.getElementById('recoverable-section') as HTMLDivElement;
+const recoverableTitle = document.getElementById('recoverable-title') as HTMLHeadingElement;
+const recoverableDesc = document.getElementById('recoverable-desc') as HTMLParagraphElement;
+const recoverablePolishedText = document.getElementById('recoverable-polished-text') as HTMLDivElement;
+const recoverableRawText = document.getElementById('recoverable-raw-text') as HTMLDivElement;
+const btnRecoverPolished = document.getElementById('btn-recover-polished') as HTMLButtonElement;
+const btnRecoverRaw = document.getElementById('btn-recover-raw') as HTMLButtonElement;
 
 const lexiconForm = document.getElementById('lexicon-form') as HTMLFormElement;
 const lexiconInput = document.getElementById('lexicon-input') as HTMLInputElement;
+const lexiconError = document.getElementById('lexicon-error') as HTMLDivElement;
 const lexiconTags = document.getElementById('lexicon-tags') as HTMLDivElement;
 const historyList = document.getElementById('history-list') as HTMLDivElement;
 
+let micTestStream: MediaStream | null = null;
+let micTestCtx: AudioContext | null = null;
+let micTestProc: ScriptProcessorNode | null = null;
+let micTestChunks: Float32Array[] = [];
+let micTestSamples = 0;
+let micTestRate = 16000;
+let micTestRunning = false;
+let micTestToken = 0;
+
 let forceWizardOpen = false;
 let lastSnapshot: DashboardSnapshot | null = null;
+let wizardDraftModel: string | null = null;
 
 function formatMacKey(key: MacTriggerKey): string {
   if (key === 'rightOption') return '右 Option (⌥)';
@@ -111,7 +138,7 @@ function render(snapshot: DashboardSnapshot): void {
   lastSnapshot = snapshot;
   const { status, settings, history } = snapshot;
   const isMac = status.platform === 'darwin';
-  const triggerName = isMac ? formatMacKey(settings.macTriggerKey) : 'RightAlt';
+  const triggerName = snapshot.triggerLabel || (isMac ? formatMacKey(settings.macTriggerKey) : 'RightAlt');
 
   headerSubtitle.textContent = `100% 本地离线语音精修输入 · 主口述键 ${triggerName}（短按免提 / 长按松手即发 / Esc 取消）`;
   wizardHotkeyDesc.textContent = `按住 ${triggerName} 说话、松手自动上屏（按住口述）；轻按一下锁定持续录音，再按一下结束（免提长录）；录音中按 Esc 随时取消。`;
@@ -132,13 +159,15 @@ function render(snapshot: DashboardSnapshot): void {
     ? '✓ SenseVoiceSmall INT8 已就绪（已内置，100% 离线可用）。'
     : `⚠ 语音识别引擎暂未就绪：${status.asrError ?? '请检查模型文件'}`;
 
-  // Sync wizard radio with current setting when idle
-  if (!status.setupProgress?.running) {
-    const radio = document.querySelector<HTMLInputElement>(
-      `input[name="wizard-model"][value="${settings.ollamaModel}"]`,
-    );
-    if (radio) radio.checked = true;
+  // Keep user's wizard draft selection intact across 15s snapshot refreshes (B05)
+  if (!wizardDraftModel) {
+    wizardDraftModel = settings.ollamaModel;
   }
+  const desiredWizardModel = wizardDraftModel;
+  const radio = document.querySelector<HTMLInputElement>(
+    `input[name="wizard-model"][value="${desiredWizardModel}"]`,
+  );
+  if (radio) radio.checked = true;
   renderSetupProgress(status.setupProgress);
 
   // Conflict banner
@@ -207,23 +236,87 @@ function render(snapshot: DashboardSnapshot): void {
   selectMacKey.value = settings.macTriggerKey;
   chkAutoStyle.checked = settings.autoStyleProfile;
   chkStartup.checked = settings.launchAtStartup;
+  chkSaveHistory.checked = settings.saveHistory !== false;
 
-  // Personal Lexicon
+  // F1 Recoverable result panel (shown when not_sent / uncertain, or when history saving is disabled)
+  const rec = snapshot.recoverableResult ?? null;
+  const shouldShowRecoverable = Boolean(
+    rec && (rec.outcome !== 'sent' || settings.saveHistory === false),
+  );
+  recoverableSection.classList.toggle('hidden', !shouldShowRecoverable);
+  if (rec && shouldShowRecoverable) {
+    if (rec.outcome === 'not_sent') {
+      recoverableTitle.textContent = '⚠ 未自动粘贴 — 可在此取回最近结果';
+      recoverableDesc.textContent =
+        '因目标窗口切换或剪贴板受保护未自动粘贴，不会占用当前剪贴板。点击下方按钮手动复制。';
+    } else if (rec.outcome === 'uncertain') {
+      recoverableTitle.textContent = '⚠ 粘贴状态未知 — 请先检查目标窗口再复制';
+      recoverableDesc.textContent =
+        '系统未收到明确的发键确认，请先确认目标输入框内是否已有文字，避免重复粘贴。';
+    } else {
+      recoverableTitle.textContent = '最近一次口述结果（无历史模式 · 仅内存临时保留 5 分钟）';
+      recoverableDesc.textContent =
+        '当前已关闭历史落盘，本结果仅驻留内存并在 5 分钟后或清空/退出时自动销毁。';
+    }
+    recoverablePolishedText.textContent = rec.polishedText;
+    recoverableRawText.textContent = rec.rawTranscript;
+  }
+
+  // Personal Lexicon (Option B: LexiconEntry[] with per-term offline aliases)
   lexiconTags.innerHTML = '';
-  for (const term of settings.personalLexicon) {
-    const tag = document.createElement('span');
+  for (const entry of settings.personalLexicon) {
+    const tag = document.createElement('div');
     tag.className = 'tag';
+    tag.style.borderRadius = '10px';
+    tag.style.padding = '6px 10px';
+    tag.style.flexWrap = 'wrap';
 
-    const span = document.createElement('span');
-    span.textContent = term;
+    const span = document.createElement('strong');
+    span.textContent = entry.term;
     tag.appendChild(span);
+
+    for (const alias of entry.aliases) {
+      const aliasPill = document.createElement('span');
+      aliasPill.className = 'badge';
+      aliasPill.style.fontSize = '11px';
+      aliasPill.textContent = `${alias} → `;
+      const rmAliasBtn = document.createElement('button');
+      rmAliasBtn.type = 'button';
+      rmAliasBtn.title = `移除别名 ${alias}`;
+      rmAliasBtn.textContent = '×';
+      rmAliasBtn.addEventListener('click', () => {
+        lexiconError.textContent = '';
+        void window.keynoDashboard.removeLexiconAlias?.(entry.term, alias).then(render);
+      });
+      aliasPill.appendChild(rmAliasBtn);
+      tag.appendChild(aliasPill);
+    }
+
+    const addAliasBtn = document.createElement('button');
+    addAliasBtn.type = 'button';
+    addAliasBtn.title = `为 ${entry.term} 添加离线别名`;
+    addAliasBtn.textContent = '+别名';
+    addAliasBtn.style.fontSize = '11px';
+    addAliasBtn.addEventListener('click', () => {
+      const alias = window.prompt(`为「${entry.term}」添加离线替换别名（如 use effect）：`);
+      if (!alias || !alias.trim()) return;
+      lexiconError.textContent = '';
+      void window.keynoDashboard.addLexiconAlias?.(entry.term, alias.trim()).then((res) => {
+        if (!res.ok && res.error) {
+          lexiconError.textContent = res.error;
+        }
+        render(res.snapshot);
+      });
+    });
+    tag.appendChild(addAliasBtn);
 
     const delBtn = document.createElement('button');
     delBtn.type = 'button';
-    delBtn.title = `移除 ${term}`;
+    delBtn.title = `移除 ${entry.term}`;
     delBtn.textContent = '×';
     delBtn.addEventListener('click', () => {
-      void window.keynoDashboard.removeLexiconTerm(term).then(render);
+      lexiconError.textContent = '';
+      void window.keynoDashboard.removeLexiconTerm(entry.term).then(render);
     });
     tag.appendChild(delBtn);
 
@@ -267,11 +360,38 @@ function render(snapshot: DashboardSnapshot): void {
       badges.appendChild(fbBadge);
     }
 
+    const outcomeBadge = document.createElement('span');
+    outcomeBadge.className = 'badge';
+    if (item.injectionOutcome === 'sent') {
+      outcomeBadge.textContent = '已发送粘贴快捷键';
+    } else if (item.injectionOutcome === 'not_sent') {
+      outcomeBadge.textContent = '未自动粘贴';
+    } else if (item.injectionOutcome === 'uncertain') {
+      outcomeBadge.textContent = '粘贴状态未知';
+    } else {
+      outcomeBadge.textContent = '旧记录';
+    }
+    badges.appendChild(outcomeBadge);
+
+    const rightMeta = document.createElement('div');
+    rightMeta.className = 'meta-badges';
     const timing = document.createElement('span');
-    timing.textContent = `${formatTime(item.createdAt)} · ${item.durationMs}ms`;
+    const ms = item.processingDurationMs ?? item.durationMs;
+    timing.textContent = `${formatTime(item.createdAt)} · ${ms}ms`;
+    rightMeta.appendChild(timing);
+
+    const delItemBtn = document.createElement('button');
+    delItemBtn.type = 'button';
+    delItemBtn.textContent = '删除';
+    delItemBtn.style.fontSize = '11px';
+    delItemBtn.style.padding = '2px 6px';
+    delItemBtn.addEventListener('click', () => {
+      void window.keynoDashboard.deleteHistoryRecord?.(item.id).then(render);
+    });
+    rightMeta.appendChild(delItemBtn);
 
     meta.appendChild(badges);
-    meta.appendChild(timing);
+    meta.appendChild(rightMeta);
     card.appendChild(meta);
 
     const cols = document.createElement('div');
@@ -320,17 +440,30 @@ function buildTextColumn(title: string, text: string, btnLabel: string): HTMLDiv
   return box;
 }
 
+for (const radioEl of Array.from(document.querySelectorAll<HTMLInputElement>('input[name="wizard-model"]'))) {
+  radioEl.addEventListener('change', () => {
+    if (radioEl.checked) {
+      wizardDraftModel = radioEl.value;
+    }
+  });
+}
+
 btnOpenWizard.addEventListener('click', () => {
   forceWizardOpen = true;
+  wizardDraftModel = lastSnapshot?.settings.ollamaModel ?? wizardDraftModel;
   if (lastSnapshot) render(lastSnapshot);
 });
 
 btnCloseWizard.addEventListener('click', () => {
+  stopMicSelfTest(true);
   forceWizardOpen = false;
   if (lastSnapshot && !lastSnapshot.settings.onboardingCompleted) {
-    void window.keynoDashboard
-      .completeOnboarding(lastSnapshot.settings.polishingMode)
-      .then(render);
+    const readyForOllama =
+      lastSnapshot.settings.polishingMode === 'ollama' &&
+      lastSnapshot.status.ollamaReady &&
+      lastSnapshot.status.ollamaModelPresent;
+    const mode: PolishingMode = readyForOllama ? 'ollama' : 'offline_only';
+    void window.keynoDashboard.completeOnboarding(mode).then(render);
   } else if (lastSnapshot) {
     render(lastSnapshot);
   }
@@ -366,8 +499,20 @@ btnSkipOffline.addEventListener('click', () => {
 });
 
 btnFinishWizard.addEventListener('click', () => {
+  const readyForOllama = Boolean(
+    lastSnapshot?.status.ollamaReady && lastSnapshot?.status.ollamaModelPresent,
+  );
+  if (!readyForOllama && lastSnapshot?.settings.polishingMode !== 'offline_only') {
+    const useOffline = window.confirm(
+      '本地 Ollama 精修模型尚未就绪。点击「确定」将以「仅离线转写」模式完成向导（稍后可随时在向导中安装）；点击「取消」留在向导继续安装。',
+    );
+    if (!useOffline) return;
+    forceWizardOpen = false;
+    void window.keynoDashboard.completeOnboarding('offline_only').then(render);
+    return;
+  }
   forceWizardOpen = false;
-  const mode: PolishingMode = lastSnapshot?.settings.polishingMode ?? 'ollama';
+  const mode: PolishingMode = readyForOllama ? 'ollama' : 'offline_only';
   void window.keynoDashboard.completeOnboarding(mode).then(render);
 });
 
@@ -427,6 +572,34 @@ chkStartup.addEventListener('change', () => {
     .then(render);
 });
 
+chkSaveHistory.addEventListener('change', () => {
+  void window.keynoDashboard
+    .updateSettings({ saveHistory: chkSaveHistory.checked })
+    .then(render);
+});
+
+btnRecoverPolished.addEventListener('click', () => {
+  void window.keynoDashboard.copyLastResult?.('polished').then((ok) => {
+    if (!ok) return;
+    const prev = btnRecoverPolished.textContent;
+    btnRecoverPolished.textContent = '已复制 ✓';
+    setTimeout(() => {
+      btnRecoverPolished.textContent = prev;
+    }, 1200);
+  });
+});
+
+btnRecoverRaw.addEventListener('click', () => {
+  void window.keynoDashboard.copyLastResult?.('raw').then((ok) => {
+    if (!ok) return;
+    const prev = btnRecoverRaw.textContent;
+    btnRecoverRaw.textContent = '已复制 ✓';
+    setTimeout(() => {
+      btnRecoverRaw.textContent = prev;
+    }, 1200);
+  });
+});
+
 lexiconForm.addEventListener('submit', (e) => {
   e.preventDefault();
   const term = lexiconInput.value.trim();
@@ -435,6 +608,184 @@ lexiconForm.addEventListener('submit', (e) => {
   void window.keynoDashboard.addLexiconTerm(term).then(render);
 });
 
+function downsampleMicTest(input: Float32Array, fromRate: number): Float32Array {
+  const target = 16000;
+  if (fromRate === target) return input;
+  const ratio = fromRate / target;
+  const len = Math.max(1, Math.floor(input.length / ratio));
+  const out = new Float32Array(len);
+  for (let i = 0; i < len; i++) {
+    const src = i * ratio;
+    const i0 = Math.floor(src);
+    const i1 = Math.min(i0 + 1, input.length - 1);
+    const f = src - i0;
+    out[i] = input[i0] * (1 - f) + input[i1] * f;
+  }
+  return out;
+}
+
+function stopMicSelfTest(discard = false): void {
+  micTestToken += 1;
+  micTestRunning = false;
+  btnMicTest.textContent = '试说一句';
+  micLevelFill.style.width = '0%';
+
+  if (micTestProc) {
+    micTestProc.onaudioprocess = null;
+    try { micTestProc.disconnect(); } catch { /* ignore */ }
+    micTestProc = null;
+  }
+  if (micTestStream) {
+    for (const track of micTestStream.getTracks()) {
+      try { track.stop(); } catch { /* ignore */ }
+    }
+    micTestStream = null;
+  }
+  if (micTestCtx) {
+    void micTestCtx.close().catch(() => {});
+    micTestCtx = null;
+  }
+  void window.keynoDashboard.setSelfTestActive?.(false);
+
+  if (discard) {
+    micTestChunks = [];
+    micTestSamples = 0;
+  }
+}
+
+async function refreshAudioDevices(): Promise<void> {
+  if (!navigator.mediaDevices?.enumerateDevices) return;
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const inputs = devices.filter((d) => d.kind === 'audioinput');
+    const selectedId = lastSnapshot?.settings.audioInputDeviceId ?? '';
+    for (const sel of [selectWizardMic, selectAudioDevice]) {
+      if (!sel) continue;
+      sel.innerHTML = '<option value="">跟随系统默认麦克风</option>';
+      for (const dev of inputs) {
+        const opt = document.createElement('option');
+        opt.value = dev.deviceId;
+        opt.textContent = dev.label || `麦克风 (${dev.deviceId.slice(0, 8)})`;
+        sel.appendChild(opt);
+      }
+      sel.value = inputs.some((d) => d.deviceId === selectedId) ? selectedId : '';
+    }
+  } catch {
+    // Ignore enumerate failure when permission not yet granted
+  }
+}
+
+async function toggleMicSelfTest(): Promise<void> {
+  if (micTestRunning) {
+    const chunks = micTestChunks;
+    const count = micTestSamples;
+    const rate = micTestRate;
+    stopMicSelfTest(true);
+    if (count === 0) {
+      micTestPreview.textContent = '未采集到音频，请重试。';
+      return;
+    }
+    micTestPreview.textContent = '正在本地转写预览…';
+    const merged = new Float32Array(count);
+    let offset = 0;
+    for (const c of chunks) {
+      merged.set(c, offset);
+      offset += c.length;
+    }
+    const pcm16k = downsampleMicTest(merged, rate);
+    const res = await window.keynoDashboard.testTranscribe?.(pcm16k, 16000);
+    if (res?.ok) {
+      micTestPreview.textContent = `✓ 试说转写预览：${res.text}`;
+    } else {
+      micTestPreview.textContent = `⚠ ${res?.message || '试说失败，请检查麦克风后重试'}`;
+    }
+    return;
+  }
+
+  const myToken = ++micTestToken;
+  micTestChunks = [];
+  micTestSamples = 0;
+  micTestPreview.textContent = '正在请求麦克风权限…';
+  await window.keynoDashboard.setSelfTestActive?.(true);
+
+  let localStream: MediaStream | null = null;
+  try {
+    const chosenId = selectWizardMic.value || lastSnapshot?.settings.audioInputDeviceId || '';
+    const audioConstraint: MediaTrackConstraints = chosenId
+      ? { channelCount: 1, sampleRate: 16000, deviceId: { exact: chosenId } }
+      : { channelCount: 1, sampleRate: 16000 };
+    localStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraint, video: false });
+    if (myToken !== micTestToken || document.hidden) {
+      for (const t of localStream.getTracks()) t.stop();
+      void window.keynoDashboard.setSelfTestActive?.(false);
+      return;
+    }
+
+    micTestStream = localStream;
+    micTestCtx = new AudioContext({ sampleRate: 16000 });
+    micTestRate = micTestCtx.sampleRate || 16000;
+    const src = micTestCtx.createMediaStreamSource(localStream);
+    micTestProc = micTestCtx.createScriptProcessor(2048, 1, 1);
+    micTestProc.onaudioprocess = (ev) => {
+      if (!micTestRunning) return;
+      const ch = ev.inputBuffer.getChannelData(0);
+      const copy = new Float32Array(ch.length);
+      copy.set(ch);
+      micTestChunks.push(copy);
+      micTestSamples += copy.length;
+      let sumSq = 0;
+      for (let i = 0; i < copy.length; i += 4) sumSq += copy[i] * copy[i];
+      const rms = Math.sqrt(sumSq / Math.max(1, copy.length / 4));
+      micLevelFill.style.width = `${Math.min(100, Math.round(rms * 400))}%`;
+    };
+    src.connect(micTestProc);
+    micTestProc.connect(micTestCtx.destination);
+    micTestRunning = true;
+    btnMicTest.textContent = '结束试说并转写';
+    micTestPreview.textContent = '正在收音，请说一句话，说完点击「结束试说并转写」…';
+    void refreshAudioDevices();
+  } catch (err) {
+    if (localStream) {
+      for (const t of localStream.getTracks()) t.stop();
+    }
+    stopMicSelfTest(true);
+    const msg = err instanceof Error ? err.message : String(err);
+    wizardMicStatus.textContent = `⚠ 麦克风不可用（${msg}），请检查系统麦克风权限或切换设备后重试。`;
+    micTestPreview.textContent = '试说未启动。';
+  }
+}
+
+btnRefreshMics.addEventListener('click', () => {
+  void refreshAudioDevices();
+});
+
+btnMicTest.addEventListener('click', () => {
+  void toggleMicSelfTest();
+});
+
+for (const sel of [selectWizardMic, selectAudioDevice]) {
+  sel.addEventListener('change', () => {
+    const deviceId = sel.value || null;
+    void window.keynoDashboard.updateSettings({ audioInputDeviceId: deviceId }).then((snap) => {
+      render(snap);
+      void refreshAudioDevices();
+    });
+  });
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && micTestRunning) {
+    stopMicSelfTest(true);
+  }
+});
+
+navigator.mediaDevices?.addEventListener?.('devicechange', () => {
+  void refreshAudioDevices();
+});
+
 window.keynoDashboard.onSnapshot((snapshot) => render(snapshot));
 window.keynoDashboard.onSetupProgress((progress) => renderSetupProgress(progress));
-void window.keynoDashboard.getSnapshot().then(render);
+void window.keynoDashboard.getSnapshot().then((snap) => {
+  render(snap);
+  void refreshAudioDevices();
+});

@@ -1,10 +1,13 @@
-import { StyleProfile, VramPolicy } from '../../shared/types';
+import { FallbackReason, LexiconEntry, StyleProfile, VramPolicy } from '../../shared/types';
+import { createLoopbackFetch, normalizeLoopbackBaseUrl } from '../urlPolicy';
+import { applyLexiconAliases, extractCanonicalTerms, normalizeLexiconEntries } from './lexiconApplier';
 
 export interface PolishResult {
   polishedText: string;
   usedFallback: boolean;
   bypassedLlm: boolean;
-  fallbackReason?: string;
+  fallbackReason?: FallbackReason;
+  fallbackDetail?: string;
 }
 
 export interface OllamaHealthStatus {
@@ -19,11 +22,29 @@ export interface OllamaPolisherConfig {
   vramPolicy: VramPolicy;
   timeoutMs?: number;
   fetchFn?: typeof fetch;
+  maxContextChars?: number;
+}
+
+export interface PolishOptions {
+  signal?: AbortSignal;
 }
 
 const FILLER_PATTERN = /(嗯+|啊+|呃+|额+|嘶+|哎+|诶+|哦+|那个|然后呢|就是说|就是|嘛)/;
 const SELF_CORRECTION_HINT = /(不对|不是|改成|算了|应该说|重说)/;
+const EXPLICIT_SELF_CORRECTION_PIVOT = /(不对|算了|重说|应该说|不是[，,\s]*改)/;
 const TRAILING_PUNCT_REGEX = /[。！？!?，,、.]+$/;
+
+const NEGATION_TOKEN_RE = /(不要|不能|别|没有|没|暂不|无需|不用|取消|勿|停止|不再)/g;
+const ASSISTANT_SHORT_REPLIES = new Set([
+  '已完成',
+  '好的',
+  '收到',
+  '没问题',
+  '已处理',
+  '已修改',
+  'done',
+  'ok',
+]);
 
 const ASSISTANT_PREFIXES = [
   '好的，',
@@ -77,16 +98,14 @@ export function stripBasicFillers(raw: string): string {
 
 export function buildPolishSystemPrompt(
   style: StyleProfile,
-  personalLexicon: string[],
+  personalLexicon: Array<string | LexiconEntry>,
 ): string {
   const styleRule =
     style === 'chat'
       ? '当前风格档位为【即时通讯（chat）】：语气自然凝练，口语化书面表达；如果是简短单句，末尾不要强加生硬的句号（问号与感叹号按需保留）。'
       : '当前风格档位为【文档与代码（document）】：标点规范完整，较长内容合理分段，技术术语、路径与代码标识符保持严谨准确。';
 
-  const lexiconList = personalLexicon
-    .map((t) => t.trim())
-    .filter(Boolean);
+  const lexiconList = extractCanonicalTerms(personalLexicon);
 
   const lexiconRule =
     lexiconList.length > 0
@@ -102,7 +121,7 @@ export function buildPolishSystemPrompt(
     '1. 剔除口水词（如“嗯”、“啊”、“呃”、“那个”、“然后呢”等无语义停顿）和无意义重复。',
     '2. 消解中途改口（如“周三下午……不对，改周四上午”只保留最终确认的“周四上午”；“端口三千不对改成八零八零”只保留“端口改成 8080”）。',
     '3. 保留中英混输：中文夹杂的英文专有名词、技术词、代码标识符原样保留英文，不要整句翻译。',
-    '4. 补全合理的标点符号与必要分段。',
+    '4. 补全合理的标点符号与必要分段，严禁反转否定语气或篡改关键数字。',
     styleRule,
     lexiconRule,
     '【输出格式】',
@@ -112,12 +131,49 @@ export function buildPolishSystemPrompt(
     .join('\n');
 }
 
+function countNonCorrectionNegations(text: string): number {
+  const clauses = text.split(/[，,。！？!?;；\n]+/).map((c) => c.trim()).filter(Boolean);
+  let count = 0;
+  for (const clause of clauses) {
+    // Strip pure self-correction pivots like "不对" or "不是，改成..." before counting semantic negations
+    const cleaned = clause
+      .replace(/不对/g, '')
+      .replace(/不是(?=[，,\s]*(?:改|应该说|重说))/g, '');
+    const matches = cleaned.match(NEGATION_TOKEN_RE);
+    if (matches && matches.length > 0) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function extractArabicNumbers(text: string): string[] {
+  return text.match(/\d+(?:\.\d+)?/g) ?? [];
+}
+
+function extractCodeIdentifiers(text: string): string[] {
+  const out: string[] = [];
+  // snake_case (foo_bar) or camelCase (useEffect)
+  const matches = text.match(/\b(?:[a-zA-Z]+_[a-zA-Z0-9_]+|[a-z]+[A-Z][a-zA-Z0-9]*)\b/g) ?? [];
+  for (const m of matches) {
+    out.push(m);
+  }
+  return out;
+}
+
 export function validatePolishedOutput(
   raw: string,
   candidate: string,
 ): { ok: boolean; text: string; reason?: string } {
-  let text = (candidate || '')
-    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+  const rawCandidate = candidate || '';
+
+  // 1. Reject unclosed or stray <think> / </think> tags (B08)
+  const strippedClosedThink = rawCandidate.replace(/<think>[\s\S]*?<\/think>/gi, '');
+  if (/<\/?think\b/i.test(strippedClosedThink)) {
+    return { ok: false, text: '', reason: 'unclosed_think_tag' };
+  }
+
+  let text = strippedClosedThink
     .replace(/<\/?raw_transcript>/gi, '')
     .trim();
 
@@ -150,6 +206,56 @@ export function validatePolishedOutput(
     }
   }
 
+  // 2. Reject assistant completion replies replacing a long utterance (e.g. "已完成。")
+  const candidateCore = text.replace(TRAILING_PUNCT_REGEX, '').trim().toLowerCase();
+  if (
+    rawTrimmed.length >= 10 &&
+    ASSISTANT_SHORT_REPLIES.has(candidateCore) &&
+    !lowerRaw.includes(candidateCore)
+  ) {
+    return { ok: false, text, reason: 'assistant_reply_truncation' };
+  }
+
+  // 3. Reject Q&A / definition answering instead of keeping the request itself
+  if (
+    /(?:请)?(?:解释一下|介绍一下|说明一下|告诉我)?什么是/.test(rawTrimmed) &&
+    !/(?:解释|介绍|说明|什么|？|\?)/.test(text) &&
+    /(?:是指|是一种|是.+协议|是.+技术|是.+概念|is a |stands for )/i.test(text)
+  ) {
+    return { ok: false, text, reason: 'instruction_hijack_answer' };
+  }
+
+  // 4. Clause-level negation preservation (never exempt simply because "改成" appears!)
+  const rawNegClauses = countNonCorrectionNegations(rawTrimmed);
+  if (rawNegClauses > 0) {
+    const candNegClauses = countNonCorrectionNegations(text);
+    if (candNegClauses < rawNegClauses) {
+      return { ok: false, text, reason: 'negation_flipped' };
+    }
+  }
+
+  // 5. Conservative number preservation when no explicit self-correction pivot exists
+  const hasExplicitSelfCorrection = EXPLICIT_SELF_CORRECTION_PIVOT.test(rawTrimmed);
+  if (!hasExplicitSelfCorrection) {
+    const rawNums = extractArabicNumbers(rawTrimmed);
+    if (rawNums.length > 0) {
+      const candNums = extractArabicNumbers(text);
+      for (const num of rawNums) {
+        if (!candNums.includes(num)) {
+          return { ok: false, text, reason: `number_mismatch:${num}` };
+        }
+      }
+    }
+  }
+
+  // 6. Preserve explicit code identifiers (foo_bar, useEffect, etc.)
+  const rawIds = extractCodeIdentifiers(rawTrimmed);
+  for (const id of rawIds) {
+    if (!text.includes(id)) {
+      return { ok: false, text, reason: `identifier_missing:${id}` };
+    }
+  }
+
   return { ok: true, text };
 }
 
@@ -158,18 +264,22 @@ export class OllamaPolisher {
   private model: string;
   private vramPolicy: VramPolicy;
   private readonly timeoutMs: number;
+  private readonly maxContextChars: number;
   private readonly fetchFn: typeof fetch;
 
   constructor(config: OllamaPolisherConfig) {
-    this.baseUrl = config.baseUrl.replace(/\/+$/, '');
+    this.baseUrl = normalizeLoopbackBaseUrl(config.baseUrl);
     this.model = config.model;
     this.vramPolicy = config.vramPolicy;
     this.timeoutMs = config.timeoutMs ?? 25000;
-    this.fetchFn = config.fetchFn ?? fetch;
+    this.maxContextChars = config.maxContextChars ?? 2400;
+    this.fetchFn = createLoopbackFetch(config.fetchFn ?? fetch);
   }
 
-  public updateConfig(partial: Partial<Pick<OllamaPolisherConfig, 'baseUrl' | 'model' | 'vramPolicy'>>): void {
-    if (partial.baseUrl) this.baseUrl = partial.baseUrl.replace(/\/+$/, '');
+  public updateConfig(
+    partial: Partial<Pick<OllamaPolisherConfig, 'baseUrl' | 'model' | 'vramPolicy'>>,
+  ): void {
+    if (partial.baseUrl) this.baseUrl = normalizeLoopbackBaseUrl(partial.baseUrl, this.baseUrl);
     if (partial.model) this.model = partial.model;
     if (partial.vramPolicy) this.vramPolicy = partial.vramPolicy;
   }
@@ -179,14 +289,13 @@ export class OllamaPolisher {
   }
 
   public async checkHealth(): Promise<OllamaHealthStatus> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3000);
     try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 3000);
       const res = await this.fetchFn(`${this.baseUrl}/api/tags`, {
         method: 'GET',
         signal: controller.signal,
       });
-      clearTimeout(timer);
 
       if (!res.ok) {
         return {
@@ -213,6 +322,8 @@ export class OllamaPolisher {
         modelPresent: false,
         error: err instanceof Error ? err.message : String(err),
       };
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -254,28 +365,54 @@ export class OllamaPolisher {
   public async polish(
     rawTranscript: string,
     style: StyleProfile,
-    personalLexicon: string[],
+    personalLexicon: Array<string | LexiconEntry>,
+    options: PolishOptions = {},
   ): Promise<PolishResult> {
+    if (options.signal?.aborted) {
+      const err = new Error('Polish cancelled');
+      err.name = 'AbortError';
+      throw err;
+    }
+
+    const entries = normalizeLexiconEntries(personalLexicon);
     const trimmed = (rawTranscript || '').trim();
     if (!trimmed) {
       return { polishedText: '', usedFallback: false, bypassedLlm: true };
     }
 
     if (isShortUtterancePassthrough(trimmed)) {
+      const aliased = applyLexiconAliases(trimmed, entries);
       return {
-        polishedText: formatShortUtterance(trimmed, style),
+        polishedText: formatShortUtterance(aliased, style),
         usedFallback: false,
         bypassedLlm: true,
       };
     }
 
-    const systemPrompt = buildPolishSystemPrompt(style, personalLexicon);
+    const systemPrompt = buildPolishSystemPrompt(style, entries);
     const userMessage = `<raw_transcript>\n${trimmed}\n</raw_transcript>`;
 
-    try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    // B07: Pre-polish context budget guard (preserve full raw text when over num_ctx budget)
+    if (systemPrompt.length + userMessage.length > this.maxContextChars) {
+      return {
+        polishedText: applyLexiconAliases(trimmed, entries),
+        usedFallback: true,
+        bypassedLlm: true,
+        fallbackReason: 'context_budget_exceeded',
+      };
+    }
 
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, this.timeoutMs);
+
+    const onExternalAbort = () => controller.abort();
+    options.signal?.addEventListener('abort', onExternalAbort, { once: true });
+
+    try {
       const res = await this.fetchFn(`${this.baseUrl}/api/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -296,17 +433,21 @@ export class OllamaPolisher {
           ],
         }),
       });
-      clearTimeout(timer);
 
       if (!res.ok) {
+        const bodyText = await res.text().catch(() => '');
+        const isModelMissing =
+          res.status === 404 || /model.*not found/i.test(bodyText);
         return {
-          polishedText: stripBasicFillers(trimmed),
+          polishedText: applyLexiconAliases(stripBasicFillers(trimmed), entries),
           usedFallback: true,
           bypassedLlm: false,
-          fallbackReason: `ollama_http_${res.status}`,
+          fallbackReason: isModelMissing ? 'model_missing' : 'http_error',
+          fallbackDetail: `ollama_http_${res.status}`,
         };
       }
 
+      // Timer stays active through full body read (B07)
       const payload = (await res.json()) as {
         message?: { content?: string };
       };
@@ -315,10 +456,11 @@ export class OllamaPolisher {
 
       if (!validation.ok) {
         return {
-          polishedText: stripBasicFillers(trimmed),
+          polishedText: applyLexiconAliases(stripBasicFillers(trimmed), entries),
           usedFallback: true,
           bypassedLlm: false,
-          fallbackReason: validation.reason,
+          fallbackReason: 'validation_failed',
+          fallbackDetail: validation.reason,
         };
       }
 
@@ -338,12 +480,24 @@ export class OllamaPolisher {
         bypassedLlm: false,
       };
     } catch (err) {
+      // Cancellation is a terminal state — NEVER fall back to cleaned transcript!
+      if (options.signal?.aborted) {
+        const cancelErr = new Error('Polish cancelled');
+        cancelErr.name = 'AbortError';
+        throw cancelErr;
+      }
+
+      const reason: FallbackReason = timedOut ? 'timeout' : 'ollama_unreachable';
       return {
-        polishedText: stripBasicFillers(trimmed),
+        polishedText: applyLexiconAliases(stripBasicFillers(trimmed), entries),
         usedFallback: true,
         bypassedLlm: false,
-        fallbackReason: err instanceof Error ? err.message : String(err),
+        fallbackReason: reason,
+        fallbackDetail: err instanceof Error ? err.message : String(err),
       };
+    } finally {
+      clearTimeout(timer);
+      options.signal?.removeEventListener('abort', onExternalAbort);
     }
   }
 }

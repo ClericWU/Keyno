@@ -8,9 +8,11 @@
   "scripts": {
     "build:ts": "tsc -p tsconfig.renderer.json && tsc -p tsconfig.json && node scripts/copy-assets.mjs",
     "build:mac-bridge": "node scripts/build-mac-bridge.mjs",
-    "build": "npm run build:ts",
+    "build:native-if-needed": "node -e \"if(process.platform==='darwin')require('node:child_process').execFileSync(process.execPath,['scripts/build-mac-bridge.mjs'],{stdio:'inherit'})\"",
+    "build": "npm run build:ts && npm run build:native-if-needed",
     "icon:gen": "node scripts/generate-icon.mjs",
     "setup": "node scripts/setup-models.mjs",
+    "setup:ollama": "node scripts/setup-ollama.mjs",
     "dev": "npm run build && electron dist/main/index.js",
     "start": "electron dist/main/index.js",
     "test": "vitest run",
@@ -45,6 +47,8 @@
     "asar": true,
     "asarUnpack": [
       "dist/main/win32BridgeWorker.js",
+      "dist/main/pipeline/asrWorker.js",
+      "dist/main/pipeline/asrEngine.js",
       "node_modules/koffi/**/*",
       "node_modules/sherpa-onnx-node/**/*",
       "node_modules/sherpa-onnx-win-x64/**/*",

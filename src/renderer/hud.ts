@@ -1,4 +1,8 @@
-import type { HudBridgeApi, HudStatePayload } from '../shared/types';
+import type {
+  HudBridgeApi,
+  HudStartCapturePayload,
+  HudStatePayload,
+} from '../shared/types';
 
 declare global {
   interface Window {
@@ -19,8 +23,35 @@ let sourceNode: MediaStreamAudioSourceNode | null = null;
 let processorNode: ScriptProcessorNode | null = null;
 let capturedChunks: Float32Array[] = [];
 let totalSamples = 0;
-let isCapturing = false;
 let captureSampleRate = TARGET_SAMPLE_RATE;
+
+let activeSessionId: string | null = null;
+let captureState: 'idle' | 'starting' | 'capturing' = 'idle';
+let maxDurationTimer: ReturnType<typeof setTimeout> | null = null;
+let countdownTimer: ReturnType<typeof setInterval> | null = null;
+let lastStatePayload: HudStatePayload | null = null;
+
+function stopTracks(stream: MediaStream | null): void {
+  if (!stream) return;
+  for (const track of stream.getTracks()) {
+    try {
+      track.stop();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function clearDurationTimers(): void {
+  if (maxDurationTimer !== null) {
+    clearTimeout(maxDurationTimer);
+    maxDurationTimer = null;
+  }
+  if (countdownTimer !== null) {
+    clearInterval(countdownTimer);
+    countdownTimer = null;
+  }
+}
 
 function updateWaveform(rms: number): void {
   const scaled = Math.min(1, rms * 10);
@@ -56,22 +87,26 @@ function downsampleTo16k(input: Float32Array, fromRate: number): Float32Array {
 }
 
 function teardownAudio(): void {
-  isCapturing = false;
+  clearDurationTimers();
   if (processorNode) {
     processorNode.onaudioprocess = null;
-    try { processorNode.disconnect(); } catch { /* ignore */ }
+    try {
+      processorNode.disconnect();
+    } catch {
+      // ignore
+    }
     processorNode = null;
   }
   if (sourceNode) {
-    try { sourceNode.disconnect(); } catch { /* ignore */ }
+    try {
+      sourceNode.disconnect();
+    } catch {
+      // ignore
+    }
     sourceNode = null;
   }
-  if (mediaStream) {
-    for (const track of mediaStream.getTracks()) {
-      track.stop();
-    }
-    mediaStream = null;
-  }
+  stopTracks(mediaStream);
+  mediaStream = null;
   if (audioContext) {
     void audioContext.close().catch(() => {});
     audioContext = null;
@@ -79,32 +114,75 @@ function teardownAudio(): void {
   resetWaveform();
 }
 
-async function startCapture(): Promise<void> {
+async function acquireMicrophoneStream(deviceId?: string | null): Promise<MediaStream> {
+  const baseAudio: MediaTrackConstraints = {
+    channelCount: 1,
+    sampleRate: TARGET_SAMPLE_RATE,
+    echoCancellation: true,
+    noiseSuppression: true,
+    autoGainControl: true,
+  };
+
+  if (deviceId) {
+    try {
+      return await navigator.mediaDevices.getUserMedia({
+        audio: { ...baseAudio, deviceId: { exact: deviceId } },
+        video: false,
+      });
+    } catch (err) {
+      const name = err instanceof Error ? err.name : '';
+      if (name === 'OverconstrainedError' || name === 'NotFoundError') {
+        // Fallback to system default device if saved device was unplugged
+        return await navigator.mediaDevices.getUserMedia({
+          audio: baseAudio,
+          video: false,
+        });
+      }
+      throw err;
+    }
+  }
+
+  return await navigator.mediaDevices.getUserMedia({
+    audio: baseAudio,
+    video: false,
+  });
+}
+
+async function startCapture(payload?: HudStartCapturePayload): Promise<void> {
+  const sessionId = payload?.sessionId || 'legacy';
   teardownAudio();
   capturedChunks = [];
   totalSamples = 0;
+  activeSessionId = sessionId;
+  captureState = 'starting';
 
+  let localStream: MediaStream | null = null;
   try {
-    mediaStream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        channelCount: 1,
-        sampleRate: TARGET_SAMPLE_RATE,
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
-      },
-      video: false,
-    });
+    localStream = await acquireMicrophoneStream(payload?.deviceId);
+
+    // Re-check session validity after async getUserMedia completes
+    if (activeSessionId !== sessionId || captureState !== 'starting') {
+      stopTracks(localStream);
+      return;
+    }
 
     const Ctx = window.AudioContext;
-    audioContext = new Ctx({ sampleRate: TARGET_SAMPLE_RATE });
+    const localCtx = new Ctx({ sampleRate: TARGET_SAMPLE_RATE });
+    if (activeSessionId !== sessionId || captureState !== 'starting') {
+      stopTracks(localStream);
+      void localCtx.close().catch(() => {});
+      return;
+    }
+
+    mediaStream = localStream;
+    audioContext = localCtx;
     captureSampleRate = audioContext.sampleRate || TARGET_SAMPLE_RATE;
 
     sourceNode = audioContext.createMediaStreamSource(mediaStream);
     processorNode = audioContext.createScriptProcessor(2048, 1, 1);
 
     processorNode.onaudioprocess = (event: AudioProcessingEvent) => {
-      if (!isCapturing) return;
+      if (activeSessionId !== sessionId || captureState !== 'capturing') return;
       const channelData = event.inputBuffer.getChannelData(0);
       const copy = new Float32Array(channelData.length);
       copy.set(channelData);
@@ -121,26 +199,63 @@ async function startCapture(): Promise<void> {
 
     sourceNode.connect(processorNode);
     processorNode.connect(audioContext.destination);
-    isCapturing = true;
+    captureState = 'capturing';
+
+    window.keynoHud.sendCaptureReady?.(sessionId);
+
+    const maxDurationMs = payload?.maxDurationMs;
+    if (typeof maxDurationMs === 'number' && maxDurationMs > 0) {
+      const deadline = Date.now() + maxDurationMs;
+      countdownTimer = setInterval(() => {
+        if (activeSessionId !== sessionId || captureState !== 'capturing') {
+          clearDurationTimers();
+          return;
+        }
+        const remainingSec = Math.ceil((deadline - Date.now()) / 1000);
+        if (remainingSec <= 10 && remainingSec > 0 && lastStatePayload) {
+          renderState({ ...lastStatePayload, countdownSeconds: remainingSec });
+        }
+      }, 500);
+
+      maxDurationTimer = setTimeout(() => {
+        if (activeSessionId !== sessionId || captureState !== 'capturing') return;
+        window.keynoHud.sendMaxDurationReached?.(sessionId);
+      }, maxDurationMs);
+    }
   } catch (err) {
+    stopTracks(localStream);
+    // Ignore stale session errors so they never clobber a newer session
+    if (activeSessionId !== sessionId) {
+      return;
+    }
+    activeSessionId = null;
+    captureState = 'idle';
     teardownAudio();
     const message = err instanceof Error ? err.message : String(err);
-    window.keynoHud.sendAudioError(message);
+    window.keynoHud.sendAudioError(message, sessionId);
   }
 }
 
-function stopCaptureAndSend(): void {
+function stopCaptureAndSend(sessionId?: string): void {
+  if (sessionId && activeSessionId !== sessionId) {
+    return;
+  }
+  const currentId = activeSessionId ?? sessionId ?? 'legacy';
+  const prevState = captureState;
+
+  // Immediately invalidate session and wipe in-memory buffers
+  activeSessionId = null;
+  captureState = 'idle';
   const chunks = capturedChunks;
   const count = totalSamples;
   const rate = captureSampleRate;
-
-  // Immediately wipe in-memory buffers
   capturedChunks = [];
   totalSamples = 0;
   teardownAudio();
 
-  if (count === 0) {
-    window.keynoHud.sendAudioResult(new Float32Array(0), TARGET_SAMPLE_RATE);
+  // If stopped while still awaiting getUserMedia, notify main immediately with empty result
+  if (prevState !== 'capturing' || count === 0) {
+    window.keynoHud.sendAudioResult(new Float32Array(0), TARGET_SAMPLE_RATE, currentId);
     return;
   }
 
@@ -152,16 +267,22 @@ function stopCaptureAndSend(): void {
   }
 
   const pcm16k = downsampleTo16k(merged, rate);
-  window.keynoHud.sendAudioResult(pcm16k, TARGET_SAMPLE_RATE);
+  window.keynoHud.sendAudioResult(pcm16k, TARGET_SAMPLE_RATE, currentId);
 }
 
-function cancelCapture(): void {
+function cancelCapture(sessionId?: string): void {
+  if (sessionId && activeSessionId !== sessionId) {
+    return;
+  }
+  activeSessionId = null;
+  captureState = 'idle';
   capturedChunks = [];
   totalSamples = 0;
   teardownAudio();
 }
 
 function renderState(payload: HudStatePayload): void {
+  lastStatePayload = payload;
   capsuleEl.className = 'capsule';
   if (payload.visible) {
     capsuleEl.classList.add('visible');
@@ -175,27 +296,34 @@ function renderState(payload: HudStatePayload): void {
     return;
   }
 
+  const triggerLabel = payload.triggerLabel || 'RightAlt';
+  const modelLabel = payload.modelLabel || 'Ollama';
+  const countdownSuffix =
+    typeof payload.countdownSeconds === 'number' && payload.countdownSeconds > 0
+      ? ` · 剩余 ${payload.countdownSeconds}s`
+      : '';
+
   switch (payload.phase) {
     case 'pressing':
     case 'hold':
       capsuleEl.classList.add('recording');
       labelEl.textContent = '聆听中';
-      hintEl.textContent = '松手即发 · Esc 取消';
+      hintEl.textContent = `松手即发 · Esc 取消${countdownSuffix}`;
       break;
     case 'hands_free':
       capsuleEl.classList.add('recording');
       labelEl.textContent = '免提长录';
-      hintEl.textContent = '再按 RightAlt 结束 · Esc 取消';
+      hintEl.textContent = `再按 ${triggerLabel} 结束 · Esc 取消${countdownSuffix}`;
       break;
     case 'transcribing':
       capsuleEl.classList.add('processing');
       labelEl.textContent = '转写中…';
-      hintEl.textContent = 'SenseVoice';
+      hintEl.textContent = 'SenseVoice · Esc 取消';
       break;
     case 'polishing':
       capsuleEl.classList.add('processing');
       labelEl.textContent = '精修中…';
-      hintEl.textContent = 'Qwen3';
+      hintEl.textContent = `${modelLabel} · Esc 取消`;
       break;
     case 'injecting':
       capsuleEl.classList.add('processing');
@@ -210,6 +338,7 @@ function renderState(payload: HudStatePayload): void {
 }
 
 window.keynoHud.onState((payload) => renderState(payload));
-window.keynoHud.onStartCapture(() => void startCapture());
-window.keynoHud.onStopCapture(() => stopCaptureAndSend());
-window.keynoHud.onCancelCapture(() => cancelCapture());
+window.keynoHud.onStartCapture((payload) => void startCapture(payload));
+window.keynoHud.onStopCapture((sessionId) => stopCaptureAndSend(sessionId));
+window.keynoHud.onCancelCapture((sessionId) => cancelCapture(sessionId));
+window.keynoHud.sendHudReady?.();

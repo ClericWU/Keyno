@@ -8,6 +8,7 @@ import Foundation
 final class BridgeState {
     var paused: Bool = false
     var recording: Bool = false
+    var cancellable: Bool = false
     var triggerKey: String = "fn" // "fn" | "rightOption" | "rightCommand"
     var triggerDown: Bool = false
     var eventTap: CFMachPort?
@@ -25,12 +26,87 @@ func emit(_ dict: [String: Any]) {
     }
 }
 
-func frontmostAppInfo() -> (String, String) {
+struct MacTargetInfo {
+    let pid: Int32
+    let windowId: String
+    let focusControlId: String
+    let processName: String
+    let bundleId: String
+    let windowTitle: String
+}
+
+func frontmostTargetInfo() -> MacTargetInfo {
     guard let app = NSWorkspace.shared.frontmostApplication else {
-        return ("", "")
+        return MacTargetInfo(pid: 0, windowId: "", focusControlId: "", processName: "", bundleId: "", windowTitle: "")
     }
-    let name = app.localizedName ?? app.bundleIdentifier ?? ""
-    return (name, name)
+    let pid = app.processIdentifier
+    let bundleId = app.bundleIdentifier ?? ""
+    let name = app.localizedName ?? bundleId
+    var windowId = "pid:\(pid)"
+    var focusControlId = ""
+    var windowTitle = ""
+
+    if AXIsProcessTrusted() {
+        let appElement = AXUIElementCreateApplication(pid)
+        var focusedWinRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &focusedWinRef) == .success,
+           let winRef = focusedWinRef {
+            windowId = "axwin:\(CFHash(winRef))"
+            var titleRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(winRef as! AXUIElement, kAXTitleAttribute as CFString, &titleRef) == .success,
+               let title = titleRef as? String {
+                windowTitle = title
+            }
+        }
+        var focusedElemRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appElement, kAXFocusedUIElementAttribute as CFString, &focusedElemRef) == .success,
+           let elemRef = focusedElemRef {
+            focusControlId = "axelem:\(CFHash(elemRef))"
+        }
+    }
+
+    return MacTargetInfo(
+        pid: pid,
+        windowId: windowId,
+        focusControlId: focusControlId,
+        processName: name,
+        bundleId: bundleId,
+        windowTitle: windowTitle
+    )
+}
+
+func matchesExpectedTarget(_ expected: [String: Any]?, actual: MacTargetInfo) -> Bool {
+    guard let exp = expected else { return true }
+    let expPid = (exp["pid"] as? NSNumber)?.int32Value ?? 0
+    let expWin = (exp["windowId"] as? String) ?? ""
+    if expPid == 0 || expWin.isEmpty || actual.pid == 0 || actual.windowId.isEmpty {
+        return false
+    }
+    if expPid != actual.pid || expWin != actual.windowId {
+        return false
+    }
+    if let expFocus = exp["focusControlId"] as? String, !expFocus.isEmpty, !actual.focusControlId.isEmpty {
+        if expFocus != actual.focusControlId {
+            return false
+        }
+    }
+    return true
+}
+
+func performCommandV() -> (ok: Bool, reason: String?) {
+    guard let src = CGEventSource(stateID: .hidSystemState) else {
+        return (false, "cgevent_source_failed")
+    }
+    let vKeyCode: CGKeyCode = 9 // kVK_ANSI_V
+    guard let down = CGEvent(keyboardEventSource: src, virtualKey: vKeyCode, keyDown: true),
+          let up = CGEvent(keyboardEventSource: src, virtualKey: vKeyCode, keyDown: false) else {
+        return (false, "cgevent_create_failed")
+    }
+    down.flags = .maskCommand
+    up.flags = .maskCommand
+    down.post(tap: .cghidEventTap)
+    up.post(tap: .cghidEventTap)
+    return (true, nil)
 }
 
 func isProcessRunning(name: String) -> Bool {
@@ -44,18 +120,6 @@ func isProcessRunning(name: String) -> Bool {
         }
     }
     return false
-}
-
-func performCommandV() {
-    guard let src = CGEventSource(stateID: .hidSystemState) else { return }
-    let vKeyCode: CGKeyCode = 9 // kVK_ANSI_V
-    if let down = CGEvent(keyboardEventSource: src, virtualKey: vKeyCode, keyDown: true),
-       let up = CGEvent(keyboardEventSource: src, virtualKey: vKeyCode, keyDown: false) {
-        down.flags = .maskCommand
-        up.flags = .maskCommand
-        down.post(tap: .cghidEventTap)
-        up.post(tap: .cghidEventTap)
-    }
 }
 
 func matchesTriggerKey(keyCode: Int64, flags: CGEventFlags) -> (matched: Bool, isDown: Bool) {
@@ -101,35 +165,42 @@ func eventTapCallback(
         if match.matched {
             if match.isDown && !state.triggerDown {
                 state.triggerDown = true
-                let (appName, windowTitle) = frontmostAppInfo()
+                let info = frontmostTargetInfo()
                 emit([
                     "type": "key",
                     "key": "Trigger",
                     "state": "down",
-                    "appName": appName,
-                    "windowTitle": windowTitle
+                    "pid": info.pid,
+                    "windowId": info.windowId,
+                    "focusControlId": info.focusControlId,
+                    "bundleId": info.bundleId,
+                    "appName": info.processName,
+                    "windowTitle": info.windowTitle
                 ])
             } else if !match.isDown && state.triggerDown {
                 state.triggerDown = false
-                let (appName, windowTitle) = frontmostAppInfo()
+                let info = frontmostTargetInfo()
                 emit([
                     "type": "key",
                     "key": "Trigger",
                     "state": "up",
-                    "appName": appName,
-                    "windowTitle": windowTitle
+                    "pid": info.pid,
+                    "windowId": info.windowId,
+                    "bundleId": info.bundleId,
+                    "appName": info.processName,
+                    "windowTitle": info.windowTitle
                 ])
             }
         }
     } else if type == .keyDown {
-        if keyCode == 53 && state.recording { // kVK_Escape
-            let (appName, windowTitle) = frontmostAppInfo()
+        if keyCode == 53 && (state.recording || state.cancellable) { // kVK_Escape
+            let info = frontmostTargetInfo()
             emit([
                 "type": "key",
                 "key": "Escape",
                 "state": "down",
-                "appName": appName,
-                "windowTitle": windowTitle
+                "appName": info.processName,
+                "windowTitle": info.windowTitle
             ])
             return nil
         }
@@ -175,6 +246,8 @@ func startStdinReader() {
                 state.paused = (obj["paused"] as? Bool) ?? false
             case "set_recording":
                 state.recording = (obj["recording"] as? Bool) ?? false
+            case "set_cancellable":
+                state.cancellable = (obj["cancellable"] as? Bool) ?? false
             case "set_trigger_key":
                 if let key = obj["key"] as? String {
                     state.triggerKey = key
@@ -200,9 +273,79 @@ func startStdinReader() {
                         }
                     }
                 }
+            case "get_foreground":
+                let requestId = (obj["requestId"] as? String) ?? ""
+                let info = frontmostTargetInfo()
+                emit([
+                    "type": "foreground",
+                    "requestId": requestId,
+                    "target": [
+                        "pid": info.pid,
+                        "windowId": info.windowId,
+                        "focusControlId": info.focusControlId,
+                        "processName": info.processName,
+                        "bundleId": info.bundleId,
+                        "windowTitle": info.windowTitle
+                    ]
+                ])
+            case "get_clipboard_seq":
+                let requestId = (obj["requestId"] as? String) ?? ""
+                emit([
+                    "type": "clipboard_seq",
+                    "requestId": requestId,
+                    "seq": NSPasteboard.general.changeCount
+                ])
             case "paste":
-                performCommandV()
-                emit(["type": "ack", "cmd": "paste"])
+                let requestId = (obj["requestId"] as? String) ?? ""
+                let expectedTarget = obj["expectedTarget"] as? [String: Any]
+                if !matchesExpectedTarget(expectedTarget, actual: frontmostTargetInfo()) {
+                    emit([
+                        "type": "ack",
+                        "cmd": "paste",
+                        "requestId": requestId,
+                        "status": "not_sent",
+                        "reason": "target_changed"
+                    ])
+                    break
+                }
+                if let expectedSeq = (obj["expectedSeq"] as? NSNumber)?.intValue {
+                    if NSPasteboard.general.changeCount != expectedSeq {
+                        emit([
+                            "type": "ack",
+                            "cmd": "paste",
+                            "requestId": requestId,
+                            "status": "not_sent",
+                            "reason": "clipboard_changed"
+                        ])
+                        break
+                    }
+                }
+                if let expectedToken = obj["ownershipToken"] as? String, !expectedToken.isEmpty {
+                    let pType = NSPasteboard.PasteboardType("application/x-keyno-ownership")
+                    let actualToken = NSPasteboard.general.string(forType: pType) ?? ""
+                    if actualToken != expectedToken {
+                        emit([
+                            "type": "ack",
+                            "cmd": "paste",
+                            "requestId": requestId,
+                            "status": "not_sent",
+                            "reason": "clipboard_ownership_mismatch"
+                        ])
+                        break
+                    }
+                }
+                let res = performCommandV()
+                if res.ok {
+                    emit(["type": "ack", "cmd": "paste", "requestId": requestId, "status": "sent"])
+                } else {
+                    emit([
+                        "type": "ack",
+                        "cmd": "paste",
+                        "requestId": requestId,
+                        "status": "not_sent",
+                        "reason": res.reason ?? "paste_failed"
+                    ])
+                }
             case "exit":
                 exit(0)
             default:

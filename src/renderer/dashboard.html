@@ -489,6 +489,28 @@
     <span>⚠ 检测到原版 <strong>Typeless</strong> 正在后台运行，与热键存在冲突，建议退出原版或暂时暂停 Keyno 热键接管。</span>
   </div>
 
+  <!-- F1 Recoverable Result Card -->
+  <div id="recoverable-section" class="section hidden">
+    <div class="section-head">
+      <h2 id="recoverable-title">最近一次可找回结果</h2>
+      <div class="header-actions">
+        <button id="btn-recover-polished" class="primary">复制精修稿</button>
+        <button id="btn-recover-raw">复制原稿</button>
+      </div>
+    </div>
+    <p id="recoverable-desc" class="status-sub" style="margin-bottom: 10px;"></p>
+    <div class="history-cols">
+      <div class="col-box">
+        <div class="col-title">精修文本（Polished Text）</div>
+        <div id="recoverable-polished-text" class="col-text"></div>
+      </div>
+      <div class="col-box">
+        <div class="col-title">原始转写（Raw Transcript）</div>
+        <div id="recoverable-raw-text" class="col-text"></div>
+      </div>
+    </div>
+  </div>
+
   <!-- First-run / Environment Onboarding Card -->
   <div id="onboarding-card" class="onboarding hidden">
     <div class="onboarding-head">
@@ -541,6 +563,24 @@
           <div id="setup-progress-fill" class="progress-bar-fill"></div>
         </div>
         <div id="setup-progress-text" class="progress-text">准备中…</div>
+      </div>
+    </div>
+
+    <div class="onboarding-step">
+      <h3>麦克风与离线转写自检（无需 Ollama）</h3>
+      <p id="wizard-mic-status">选择输入设备并点击「试说一句」，验证麦克风收音与本地转写预览（不会粘贴或写入历史）。</p>
+      <div class="setup-actions">
+        <select id="select-wizard-mic">
+          <option value="">跟随系统默认麦克风</option>
+        </select>
+        <button id="btn-refresh-mics" type="button">刷新设备</button>
+        <button id="btn-mic-test" type="button" class="primary">试说一句</button>
+      </div>
+      <div class="progress-wrap" style="margin-top:8px;">
+        <div class="progress-bar-bg">
+          <div id="mic-level-fill" class="progress-bar-fill" style="width:0%;"></div>
+        </div>
+        <div id="mic-test-preview" class="progress-text">点击「试说一句」后开口说话，再点一次结束试说。</div>
       </div>
     </div>
 
@@ -623,6 +663,13 @@
       </label>
 
       <label class="pref-item">
+        <span>输入麦克风：</span>
+        <select id="select-audio-device">
+          <option value="">跟随系统默认麦克风</option>
+        </select>
+      </label>
+
+      <label class="pref-item">
         <input id="chk-auto-style" type="checkbox" />
         <span>按焦点软件自动切换风格档位（聊天 / 文档）</span>
       </label>
@@ -631,17 +678,23 @@
         <input id="chk-startup" type="checkbox" />
         <span>开机自启动</span>
       </label>
+
+      <label class="pref-item">
+        <input id="chk-save-history" type="checkbox" />
+        <span>保存最近 20 条口述历史（关闭后仅内存临时保留最近一条，已有历史可手动清空）</span>
+      </label>
     </div>
   </div>
 
   <div class="section">
     <div class="section-head">
-      <h2>个人术语词典（Personal Lexicon）</h2>
+      <h2>个人术语词典与离线别名规则（Personal Lexicon）</h2>
     </div>
     <form id="lexicon-form" class="lexicon-form">
       <input id="lexicon-input" type="text" placeholder="输入专有名词、项目代号或代码标识符（如 Antigravity、useEffect）" />
       <button type="submit" class="primary">添加术语</button>
     </form>
+    <div id="lexicon-error" class="status-sub" style="color: var(--err); margin-bottom: 8px;"></div>
     <div id="lexicon-tags" class="tags"></div>
   </div>
 

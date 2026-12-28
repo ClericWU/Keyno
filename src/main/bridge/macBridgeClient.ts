@@ -1,21 +1,37 @@
 import { ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import readline from 'node:readline';
-import { MacTriggerKey } from '../../shared/types';
+import { InjectionOutcome, MacTriggerKey, TargetContext } from '../../shared/types';
 import {
   BridgeKeyEvent,
   BridgePermissionStatus,
+  PasteAttemptResult,
+  PasteRequest,
   PlatformBridge,
 } from './platformBridge';
+
+interface PendingPaste {
+  resolve: (result: PasteAttemptResult) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
 
 export class MacBridgeClient extends EventEmitter implements PlatformBridge {
   private proc: ChildProcessWithoutNullStreams | null = null;
   private ready = false;
   private stopping = false;
   private pendingProcessChecks = new Map<string, Array<(running: boolean) => void>>();
-  private pendingPasteResolvers: Array<() => void> = [];
+  private pendingPastes = new Map<string, PendingPaste>();
   private pendingPermissionResolvers: Array<(status: BridgePermissionStatus) => void> = [];
+  private pendingForeground = new Map<
+    string,
+    { resolve: (target: TargetContext | null) => void; timer: ReturnType<typeof setTimeout> }
+  >();
+  private pendingClipboardSeq = new Map<
+    string,
+    { resolve: (seq: number | null) => void; timer: ReturnType<typeof setTimeout> }
+  >();
 
   constructor(private readonly binaryPath: string) {
     super();
@@ -45,6 +61,7 @@ export class MacBridgeClient extends EventEmitter implements PlatformBridge {
 
     child.on('error', (err) => {
       this.ready = false;
+      this.settlePendingOnDisconnect('bridge_error');
       this.emit('error', err);
     });
 
@@ -67,6 +84,7 @@ export class MacBridgeClient extends EventEmitter implements PlatformBridge {
     child.on('exit', (code) => {
       this.ready = false;
       this.proc = null;
+      this.settlePendingOnDisconnect('bridge_exited');
       this.emit('exit', code);
       if (!this.stopping) {
         setTimeout(() => {
@@ -80,6 +98,7 @@ export class MacBridgeClient extends EventEmitter implements PlatformBridge {
 
   public stop(): void {
     this.stopping = true;
+    this.settlePendingOnDisconnect('bridge_stopped');
     if (this.proc) {
       this.send({ cmd: 'exit' });
       const p = this.proc;
@@ -99,6 +118,10 @@ export class MacBridgeClient extends EventEmitter implements PlatformBridge {
 
   public setRecording(recording: boolean): void {
     this.send({ cmd: 'set_recording', recording });
+  }
+
+  public setCancellable(cancellable: boolean): void {
+    this.send({ cmd: 'set_cancellable', cancellable });
   }
 
   public setTriggerVk(_vk: number): void {
@@ -149,21 +172,88 @@ export class MacBridgeClient extends EventEmitter implements PlatformBridge {
     });
   }
 
-  public paste(): Promise<void> {
+  public getForegroundTarget(): Promise<TargetContext | null> {
     if (!this.proc || !this.ready) {
-      return Promise.resolve();
+      return Promise.resolve(null);
     }
-    return new Promise<void>((resolve) => {
-      this.pendingPasteResolvers.push(resolve);
-      this.send({ cmd: 'paste' });
-      setTimeout(() => {
-        const idx = this.pendingPasteResolvers.indexOf(resolve);
-        if (idx >= 0) {
-          this.pendingPasteResolvers.splice(idx, 1);
-          resolve();
+    const requestId = crypto.randomUUID();
+    return new Promise<TargetContext | null>((resolve) => {
+      const timer = setTimeout(() => {
+        if (this.pendingForeground.delete(requestId)) {
+          resolve(null);
         }
       }, 1000);
+      this.pendingForeground.set(requestId, { resolve, timer });
+      this.send({ cmd: 'get_foreground', requestId });
     });
+  }
+
+  public getClipboardSequenceNumber(): Promise<number | null> {
+    if (!this.proc || !this.ready) {
+      return Promise.resolve(null);
+    }
+    const requestId = crypto.randomUUID();
+    return new Promise<number | null>((resolve) => {
+      const timer = setTimeout(() => {
+        if (this.pendingClipboardSeq.delete(requestId)) {
+          resolve(null);
+        }
+      }, 1000);
+      this.pendingClipboardSeq.set(requestId, { resolve, timer });
+      this.send({ cmd: 'get_clipboard_seq', requestId });
+    });
+  }
+
+  public paste(request?: PasteRequest): Promise<PasteAttemptResult> {
+    const requestId = request?.requestId || crypto.randomUUID();
+    if (!this.proc || !this.ready) {
+      return Promise.resolve({
+        requestId,
+        status: 'not_sent',
+        reason: 'bridge_not_ready',
+      });
+    }
+
+    return new Promise<PasteAttemptResult>((resolve) => {
+      const timer = setTimeout(() => {
+        if (this.pendingPastes.delete(requestId)) {
+          resolve({
+            requestId,
+            status: 'uncertain',
+            reason: 'paste_ack_timeout',
+          });
+        }
+      }, 1000);
+
+      this.pendingPastes.set(requestId, { resolve, timer });
+      this.send({
+        cmd: 'paste',
+        requestId,
+        expectedTarget: request?.expectedTarget,
+        expectedSeq: request?.expectedSeq,
+        ownershipToken: request?.ownershipToken,
+      });
+    });
+  }
+
+  private settlePendingOnDisconnect(reason: string): void {
+    for (const [requestId, pending] of this.pendingPastes.entries()) {
+      clearTimeout(pending.timer);
+      pending.resolve({ requestId, status: 'uncertain', reason });
+    }
+    this.pendingPastes.clear();
+
+    for (const pending of this.pendingForeground.values()) {
+      clearTimeout(pending.timer);
+      pending.resolve(null);
+    }
+    this.pendingForeground.clear();
+
+    for (const pending of this.pendingClipboardSeq.values()) {
+      clearTimeout(pending.timer);
+      pending.resolve(null);
+    }
+    this.pendingClipboardSeq.clear();
   }
 
   private send(payload: Record<string, unknown>): void {
@@ -175,7 +265,7 @@ export class MacBridgeClient extends EventEmitter implements PlatformBridge {
     }
   }
 
-  private handleMessage(msg: Record<string, unknown>): void {
+  public handleMessage(msg: Record<string, unknown>): void {
     const type = msg.type;
     if (type === 'ready') {
       this.ready = true;
@@ -201,9 +291,47 @@ export class MacBridgeClient extends EventEmitter implements PlatformBridge {
         app: {
           processName: String(msg.appName ?? ''),
           windowTitle: String(msg.windowTitle ?? ''),
+          pid: typeof msg.pid === 'number' ? msg.pid : undefined,
+          windowId: typeof msg.windowId === 'string' ? msg.windowId : undefined,
+          focusControlId:
+            typeof msg.focusControlId === 'string' ? msg.focusControlId : undefined,
+          bundleId: typeof msg.bundleId === 'string' ? msg.bundleId : undefined,
         },
       };
       this.emit('key', ev);
+      return;
+    }
+    if (type === 'foreground') {
+      const requestId = String(msg.requestId ?? '');
+      const pending = this.pendingForeground.get(requestId);
+      if (pending) {
+        this.pendingForeground.delete(requestId);
+        clearTimeout(pending.timer);
+        const t = msg.target as Record<string, unknown> | undefined;
+        if (t && typeof t.pid === 'number' && typeof t.windowId === 'string') {
+          pending.resolve({
+            pid: t.pid,
+            windowId: t.windowId,
+            focusControlId:
+              typeof t.focusControlId === 'string' ? t.focusControlId : undefined,
+            processName: String(t.processName ?? ''),
+            bundleId: typeof t.bundleId === 'string' ? t.bundleId : undefined,
+            windowTitle: typeof t.windowTitle === 'string' ? t.windowTitle : undefined,
+          });
+        } else {
+          pending.resolve(null);
+        }
+      }
+      return;
+    }
+    if (type === 'clipboard_seq') {
+      const requestId = String(msg.requestId ?? '');
+      const pending = this.pendingClipboardSeq.get(requestId);
+      if (pending) {
+        this.pendingClipboardSeq.delete(requestId);
+        clearTimeout(pending.timer);
+        pending.resolve(typeof msg.seq === 'number' ? msg.seq : null);
+      }
       return;
     }
     if (type === 'process_status') {
@@ -217,8 +345,23 @@ export class MacBridgeClient extends EventEmitter implements PlatformBridge {
       return;
     }
     if (type === 'ack' && msg.cmd === 'paste') {
-      const resolvers = this.pendingPasteResolvers.splice(0);
-      for (const r of resolvers) r();
+      const requestId = String(msg.requestId ?? '');
+      const pending = this.pendingPastes.get(requestId);
+      if (!pending) {
+        return;
+      }
+      this.pendingPastes.delete(requestId);
+      clearTimeout(pending.timer);
+      const rawStatus = msg.status;
+      const status: InjectionOutcome =
+        rawStatus === 'sent' || rawStatus === 'not_sent' || rawStatus === 'uncertain'
+          ? rawStatus
+          : 'uncertain';
+      pending.resolve({
+        requestId,
+        status,
+        reason: typeof msg.reason === 'string' ? msg.reason : undefined,
+      });
     }
   }
 }

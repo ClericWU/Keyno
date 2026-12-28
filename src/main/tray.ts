@@ -1,32 +1,22 @@
 import { Menu, NativeImage, nativeImage, Tray } from 'electron';
+import { getTriggerLabel } from '../shared/labels';
 import {
   KeynoSettings,
-  MacTriggerKey,
   PolishingMode,
+  RecoverableResult,
   RuntimeStatus,
   VramPolicy,
 } from '../shared/types';
 
 export interface TrayControllerHandlers {
   onOpenDashboard: () => void;
+  onCopyLastResult: (kind: 'polished' | 'raw') => void;
   onTogglePaused: () => void;
   onSetVramPolicy: (policy: VramPolicy) => void;
   onSetPolishingMode: (mode: PolishingMode) => void;
   onToggleLaunchAtStartup: (enabled: boolean) => void;
   onReleaseVram: () => void;
   onQuit: () => void;
-}
-
-function formatMacTriggerLabel(key: MacTriggerKey): string {
-  if (key === 'rightOption') return '右 Option (⌥)';
-  if (key === 'rightCommand') return '右 Command (⌘)';
-  return 'Fn (🌐)';
-}
-
-function getTriggerLabel(status: RuntimeStatus, settings: KeynoSettings): string {
-  return status.platform === 'darwin'
-    ? formatMacTriggerLabel(settings.macTriggerKey)
-    : 'RightAlt';
 }
 
 function createCircleIcon(r: number, g: number, b: number): NativeImage {
@@ -71,18 +61,26 @@ export class TrayController {
 
   constructor(private readonly handlers: TrayControllerHandlers) {}
 
-  public init(status: RuntimeStatus, settings: KeynoSettings): void {
+  public init(
+    status: RuntimeStatus,
+    settings: KeynoSettings,
+    recoverableResult: RecoverableResult | null = null,
+  ): void {
     if (this.tray) return;
     this.tray = new Tray(this.idleIcon);
     this.tray.setToolTip('Keyno — 本地语音精修输入');
     this.tray.on('double-click', () => this.handlers.onOpenDashboard());
-    this.update(status, settings);
+    this.update(status, settings, recoverableResult);
   }
 
-  public update(status: RuntimeStatus, settings: KeynoSettings): void {
+  public update(
+    status: RuntimeStatus,
+    settings: KeynoSettings,
+    recoverableResult: RecoverableResult | null = null,
+  ): void {
     if (!this.tray) return;
 
-    const triggerLabel = getTriggerLabel(status, settings);
+    const triggerLabel = getTriggerLabel(status.platform, settings);
     const isRecording =
       status.phase === 'pressing' ||
       status.phase === 'hold' ||
@@ -105,10 +103,22 @@ export class TrayController {
 
     const isOfflineOnly = settings.polishingMode === 'offline_only';
 
+    const hasRecoverable = Boolean(recoverableResult);
+
     const menu = Menu.buildFromTemplate([
       {
         label: '打开主面板与词典',
         click: () => this.handlers.onOpenDashboard(),
+      },
+      {
+        label: '复制上次结果（精修稿）',
+        enabled: hasRecoverable,
+        click: () => this.handlers.onCopyLastResult('polished'),
+      },
+      {
+        label: '复制上次结果（原始转写）',
+        enabled: hasRecoverable,
+        click: () => this.handlers.onCopyLastResult('raw'),
       },
       { type: 'separator' },
       {

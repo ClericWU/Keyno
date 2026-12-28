@@ -20,18 +20,27 @@ import {
   RuntimeStatus,
   SetupProgressEvent,
 } from '../shared/types';
+import { getModelShortLabel, getTriggerLabel } from '../shared/labels';
 import { createPlatformBridge } from './bridge/createPlatformBridge';
 import { BridgeKeyEvent, PlatformBridge } from './bridge/platformBridge';
+import {
+  ActiveDictationSession,
+  DictationSessionCoordinator,
+} from './dictationSession';
 import { OllamaManager } from './ollamaManager';
-import { AsrEngine } from './pipeline/asrEngine';
+import { AsrWorkerClient } from './pipeline/asrWorkerClient';
 import { ClipboardInjector } from './pipeline/clipboardInjector';
+import { applyLexiconAliases } from './pipeline/lexiconApplier';
 import {
   formatShortUtterance,
   OllamaPolisher,
   stripBasicFillers,
 } from './pipeline/ollamaPolisher';
+import { evaluateSpeechGate } from './pipeline/speechGate';
 import { resolveStyleProfile } from './pipeline/styleMatcher';
+import { RecoverableResultStore } from './recoverableResultStore';
 import { ResolvedRuntimePaths, resolveRuntimePaths } from './runtimePaths';
+import { SetupJobManager } from './setupJobManager';
 import { LocalStore } from './store';
 import { TrayController } from './tray';
 import { TriggerStateMachine } from './triggerStateMachine';
@@ -39,11 +48,14 @@ import { TriggerStateMachine } from './triggerStateMachine';
 let runtimePaths: ResolvedRuntimePaths;
 let store: LocalStore;
 let bridge: PlatformBridge;
-let asrEngine: AsrEngine;
+let asrEngine: AsrWorkerClient;
 let polisher: OllamaPolisher;
 let ollamaManager: OllamaManager;
+let setupJobManager: SetupJobManager;
 let injector: ClipboardInjector;
 let stateMachine: TriggerStateMachine;
+let sessionCoordinator: DictationSessionCoordinator;
+let recoverableStore: RecoverableResultStore;
 let trayController: TrayController;
 
 let hudWindow: BrowserWindow | null = null;
@@ -62,6 +74,7 @@ let activeApp: ForegroundAppInfo = { processName: '', windowTitle: '' };
 let dictationStartTime = 0;
 let hudToastTimer: ReturnType<typeof setTimeout> | null = null;
 let isQuitting = false;
+let micSelfTestActive = false;
 
 function getPlatformId(): PlatformId {
   if (process.platform === 'win32') return 'win32';
@@ -101,16 +114,21 @@ function getRuntimeStatus(): RuntimeStatus {
 }
 
 function getDashboardSnapshot(): DashboardSnapshot {
+  const settings = store.getSettings();
+  const status = getRuntimeStatus();
   return {
-    settings: store.getSettings(),
+    settings,
     history: store.getHistory(),
-    status: getRuntimeStatus(),
+    status,
+    triggerLabel: getTriggerLabel(status.platform, settings),
+    modelLabel: getModelShortLabel(settings.ollamaModel),
+    recoverableResult: recoverableStore ? recoverableStore.get() : null,
   };
 }
 
 function broadcastSnapshot(): void {
   const snapshot = getDashboardSnapshot();
-  trayController.update(snapshot.status, snapshot.settings);
+  trayController.update(snapshot.status, snapshot.settings, snapshot.recoverableResult ?? null);
   if (dashboardWindow && !dashboardWindow.isDestroyed()) {
     dashboardWindow.webContents.send('dashboard:snapshot', snapshot);
   }
@@ -136,14 +154,24 @@ function positionHudWindow(): void {
 
 function sendHudState(payload: HudStatePayload): void {
   if (!hudWindow || hudWindow.isDestroyed()) return;
-  if (payload.visible) {
+  const settings = store ? store.getSettings() : null;
+  const enriched: HudStatePayload = {
+    ...payload,
+    triggerLabel:
+      payload.triggerLabel ??
+      (settings ? getTriggerLabel(getPlatformId(), settings) : 'RightAlt'),
+    modelLabel:
+      payload.modelLabel ??
+      (settings ? getModelShortLabel(settings.ollamaModel) : 'Ollama'),
+  };
+  if (enriched.visible) {
     positionHudWindow();
     if (!hudWindow.isVisible()) {
       hudWindow.showInactive();
     }
   }
-  hudWindow.webContents.send('hud:state', payload);
-  if (!payload.visible) {
+  hudWindow.webContents.send('hud:state', enriched);
+  if (!enriched.visible) {
     setTimeout(() => {
       if (
         hudWindow &&
@@ -207,6 +235,13 @@ function createHudWindow(): void {
       console.error(`[Keyno HUD] ${message}`);
     }
   });
+  hudWindow.webContents.on('render-process-gone', (_e, details) => {
+    console.error(`[Keyno HUD] Render process gone: ${details.reason}`);
+    sessionCoordinator?.handleHudCrashed();
+    if (!isQuitting && hudWindow && !hudWindow.isDestroyed()) {
+      hudWindow.loadFile(path.join(runtimePaths.rendererDir, 'hud.html'));
+    }
+  });
   positionHudWindow();
   hudWindow.loadFile(path.join(runtimePaths.rendererDir, 'hud.html'));
 }
@@ -235,7 +270,11 @@ function openDashboardWindow(): void {
   });
 
   dashboardWindow.loadFile(path.join(runtimePaths.rendererDir, 'dashboard.html'));
+  dashboardWindow.on('hide', () => {
+    micSelfTestActive = false;
+  });
   dashboardWindow.on('close', (e) => {
+    micSelfTestActive = false;
     if (!isQuitting) {
       e.preventDefault();
       dashboardWindow?.hide();
@@ -245,14 +284,22 @@ function openDashboardWindow(): void {
 
 async function refreshHealthAndConflict(): Promise<void> {
   if (!asrEngine.getStatus().ready) {
-    asrEngine.init();
+    asrEngine.start();
   }
 
-  ollamaInstalled = ollamaManager.findOllamaBinary() !== null;
-  const health = await polisher.checkHealth();
-  ollamaReady = health.running;
-  ollamaModelPresent = health.modelPresent;
-  ollamaError = health.error;
+  const currentSettings = store.getSettings();
+  if (currentSettings.polishingMode === 'offline_only') {
+    // B06: Zero Ollama HTTP probes in offline_only mode
+    ollamaReady = false;
+    ollamaModelPresent = false;
+    ollamaError = null;
+  } else {
+    ollamaInstalled = ollamaManager.findOllamaBinary() !== null;
+    const health = await polisher.checkHealth();
+    ollamaReady = health.running;
+    ollamaModelPresent = health.modelPresent;
+    ollamaError = health.error;
+  }
 
   if (process.platform === 'darwin') {
     const perm = await bridge.checkPermissions();
@@ -263,100 +310,221 @@ async function refreshHealthAndConflict(): Promise<void> {
   broadcastSnapshot();
 }
 
-async function handleAudioResult(samples: Float32Array, sampleRate: number): Promise<void> {
-  if (stateMachine.getPhase() !== 'transcribing') {
+async function handleSessionAudioReady(
+  activeSession: ActiveDictationSession,
+  samples: Float32Array,
+  sampleRate: number,
+): Promise<void> {
+  const { id: sessionId, abortController } = activeSession;
+  if (!sessionCoordinator.isSessionCurrent(sessionId)) {
     return;
   }
 
-  const startedAt = dictationStartTime || Date.now();
+  const startedAt = activeSession.startedAt || dictationStartTime || Date.now();
   try {
-    if (!samples || samples.length < 800) {
-      stateMachine.setPipelinePhase('idle');
+    const gate = evaluateSpeechGate(samples, sampleRate);
+    if (!gate.hasSpeech) {
+      sessionCoordinator.finishSession(sessionId);
+      showHudToast('未检测到有效语音', 'info', 1600);
+      broadcastSnapshot();
       return;
     }
 
-    const rawTranscript = asrEngine.transcribe(samples, sampleRate);
+    if (!sessionCoordinator.isSessionCurrent(sessionId)) return;
+    const asrRes = await asrEngine.transcribe(samples, sampleRate, {
+      signal: abortController.signal,
+    });
+    const rawTranscript = asrRes.text;
+    if (!sessionCoordinator.isSessionCurrent(sessionId) || abortController.signal.aborted) {
+      return;
+    }
+
     if (!rawTranscript) {
-      stateMachine.setPipelinePhase('idle');
+      sessionCoordinator.finishSession(sessionId);
       showHudToast('未识别到有效语音', 'info', 1600);
+      broadcastSnapshot();
       return;
     }
 
     const settings = store.getSettings();
-    const styleProfile = resolveStyleProfile(activeApp.processName, settings);
+    const styleProfile = resolveStyleProfile(activeApp, settings);
 
     let finalText: string;
     let usedFallback = false;
+    let fallbackReason: import('../shared/types').FallbackReason | undefined;
 
     if (settings.polishingMode === 'offline_only') {
       const cleaned = stripBasicFillers(rawTranscript);
-      finalText = formatShortUtterance(cleaned, styleProfile) || rawTranscript;
+      const aliased = applyLexiconAliases(cleaned, settings.personalLexicon);
+      finalText = formatShortUtterance(aliased, styleProfile) || rawTranscript;
     } else {
       stateMachine.setPipelinePhase('polishing');
       const polishResult = await polisher.polish(
         rawTranscript,
         styleProfile,
         settings.personalLexicon,
+        { signal: abortController.signal },
       );
+      if (!sessionCoordinator.isSessionCurrent(sessionId) || abortController.signal.aborted) {
+        return;
+      }
       finalText = polishResult.polishedText || rawTranscript;
       usedFallback = polishResult.usedFallback;
+      fallbackReason = polishResult.fallbackReason;
+    }
+
+    if (!sessionCoordinator.isSessionCurrent(sessionId) || abortController.signal.aborted) {
+      return;
     }
 
     stateMachine.setPipelinePhase('injecting');
-    await injector.injectText(finalText);
+    const expectedTarget =
+      activeSession.target.pid > 0 && activeSession.target.windowId
+        ? activeSession.target
+        : undefined;
+    const injection = await injector.injectText(finalText, { expectedTarget });
 
-    const durationMs = Math.max(1, Date.now() - startedAt);
-    store.addHistoryRecord({
-      id: crypto.randomUUID(),
-      createdAt: new Date().toISOString(),
-      appName: activeApp.processName || 'Unknown',
-      windowTitle: activeApp.windowTitle || '',
+    const nowMs = Date.now();
+    const durationMs = Math.max(1, nowMs - startedAt);
+    const processingDurationMs = activeSession.stopRequestedAt
+      ? Math.max(1, nowMs - activeSession.stopRequestedAt)
+      : durationMs;
+    const speakingDurationMs = activeSession.stopRequestedAt
+      ? Math.max(1, activeSession.stopRequestedAt - startedAt)
+      : undefined;
+
+    const recordId = crypto.randomUUID();
+    const createdAt = new Date().toISOString();
+    const appName = activeSession.target.processName || activeApp.processName || 'Unknown';
+
+    // Always record in-memory recoverable result (F1) regardless of history disk write
+    recoverableStore.set({
+      id: recordId,
+      createdAt,
+      appName,
       styleProfile,
       rawTranscript,
       polishedText: finalText,
-      durationMs,
+      outcome: injection.outcome,
+      reason: injection.reason,
       usedFallback,
     });
 
-    stateMachine.setPipelinePhase('idle');
-    if (usedFallback) {
-      showHudToast('精修模型未就绪，已使用原稿清洗上屏', 'warn', 2400);
+    // History persistence is isolated from injection outcome (B03)
+    let historySaveError: string | null = null;
+    if (settings.saveHistory !== false) {
+      try {
+        store.addHistoryRecord({
+          id: recordId,
+          createdAt,
+          appName,
+          styleProfile,
+          rawTranscript,
+          polishedText: finalText,
+          durationMs,
+          speakingDurationMs,
+          processingDurationMs,
+          usedFallback,
+          injectionOutcome: injection.outcome,
+          injectionReason: injection.reason,
+        });
+      } catch (saveErr) {
+        historySaveError = saveErr instanceof Error ? saveErr.message : String(saveErr);
+      }
+    }
+
+    sessionCoordinator.finishSession(sessionId);
+
+    if (injection.outcome === 'not_sent') {
+      showHudToast('未自动粘贴，可从托盘复制', 'warn', 3200);
+    } else if (injection.outcome === 'uncertain') {
+      showHudToast('粘贴状态未知，请先检查目标窗口，避免重复粘贴', 'warn', 3800);
+    } else if (injection.cleanupError) {
+      showHudToast('已发送粘贴快捷键，但剪贴板还原失败，请检查剪贴板', 'warn', 3200);
+    } else if (historySaveError) {
+      showHudToast('已发送粘贴快捷键，但历史保存失败', 'warn', 2800);
+    } else if (usedFallback) {
+      const fbMsg =
+        fallbackReason === 'timeout'
+          ? '精修超时，已使用原稿清洗并发送粘贴快捷键'
+          : fallbackReason === 'validation_failed'
+            ? '精修输出未通过保真校验，已保留原稿发送'
+            : fallbackReason === 'context_budget_exceeded'
+              ? '文本超出精修上下文预算，已保留完整原文发送'
+              : fallbackReason === 'model_missing'
+                ? '缺少精修模型，已使用原稿清洗并发送'
+                : '精修模型未就绪，已使用原稿清洗并发送';
+      showHudToast(fbMsg, 'warn', 2600);
     }
     broadcastSnapshot();
   } catch (err) {
+    if (
+      !sessionCoordinator.isSessionCurrent(sessionId) ||
+      abortController.signal.aborted ||
+      (err instanceof Error && err.name === 'AbortError')
+    ) {
+      return;
+    }
     const msg = err instanceof Error ? err.message : String(err);
-    stateMachine.setPipelinePhase('idle');
+    sessionCoordinator.finishSession(sessionId);
     showHudToast(`转写失败：${msg}`, 'error', 3500);
     broadcastSnapshot();
   }
 }
 
 function registerIpcHandlers(): void {
+  ipcMain.on('hud:ready', () => {
+    sessionCoordinator?.markHudReady();
+  });
+
+  ipcMain.on('hud:capture-ready', (_event, sessionId: string) => {
+    sessionCoordinator?.handleCaptureReady(sessionId);
+  });
+
+  ipcMain.on('hud:max-duration-reached', (_event, sessionId: string) => {
+    sessionCoordinator?.handleMaxDurationReached(sessionId);
+  });
+
   ipcMain.on(
     'hud:audio-result',
-    (_event, payload: { bytes: Uint8Array; sampleRate: number }) => {
+    (_event, payload: { bytes: Uint8Array; sampleRate: number; sessionId?: string }) => {
       if (!payload || !payload.bytes) {
-        stateMachine.setPipelinePhase('idle');
+        if (payload?.sessionId) {
+          sessionCoordinator.handleAudioResult(payload.sessionId, new Float32Array(0), 16000);
+        } else {
+          stateMachine.setPipelinePhase('idle');
+        }
         return;
       }
-      const { bytes, sampleRate } = payload;
+      const { bytes, sampleRate, sessionId } = payload;
       const copied = new Uint8Array(bytes.byteLength);
       copied.set(bytes);
       const floatSamples = new Float32Array(copied.buffer);
-      void handleAudioResult(floatSamples, sampleRate || 16000);
+      const targetSessionId = sessionId || sessionCoordinator.getActiveSession()?.id || '';
+      if (targetSessionId) {
+        sessionCoordinator.handleAudioResult(targetSessionId, floatSamples, sampleRate || 16000);
+      }
     },
   );
 
-  ipcMain.on('hud:audio-error', (_event, message: string) => {
-    stateMachine.reset();
-    bridge.setRecording(false);
-    showHudToast(`麦克风不可用：${message}`, 'error', 3500);
-    broadcastSnapshot();
+  ipcMain.on('hud:audio-error', (_event, payload: string | { message: string; sessionId?: string }) => {
+    const message = typeof payload === 'string' ? payload : payload?.message || '未知错误';
+    const sessionId = typeof payload === 'string' ? undefined : payload?.sessionId;
+    sessionCoordinator.handleAudioError(sessionId, message);
   });
 
   ipcMain.handle('dashboard:get-snapshot', () => getDashboardSnapshot());
 
   ipcMain.handle('dashboard:update-settings', (_event, partial: Partial<KeynoSettings>) => {
+    if (
+      partial.polishingMode !== undefined ||
+      partial.ollamaModel !== undefined ||
+      partial.ollamaBaseUrl !== undefined
+    ) {
+      setupJobManager.invalidateActiveJob();
+      setupProgress = null;
+    }
+
     const updated = store.updateSettings(partial);
     stateMachine.setHoldThresholdMs(updated.holdThresholdMs);
     polisher.updateConfig({
@@ -364,6 +532,7 @@ function registerIpcHandlers(): void {
       model: updated.ollamaModel,
       vramPolicy: updated.vramPolicy,
     });
+    ollamaManager.updateBaseUrl(updated.ollamaBaseUrl);
     if (partial.triggerVk !== undefined) {
       bridge.setTriggerVk(updated.triggerVk);
     }
@@ -373,7 +542,11 @@ function registerIpcHandlers(): void {
     if (partial.launchAtStartup !== undefined) {
       applyLaunchAtStartup(updated.launchAtStartup);
     }
-    if (partial.ollamaModel !== undefined || partial.ollamaBaseUrl !== undefined) {
+    if (
+      partial.polishingMode !== undefined ||
+      partial.ollamaModel !== undefined ||
+      partial.ollamaBaseUrl !== undefined
+    ) {
       void refreshHealthAndConflict();
     }
     broadcastSnapshot();
@@ -392,10 +565,61 @@ function registerIpcHandlers(): void {
     return getDashboardSnapshot();
   });
 
+  ipcMain.handle('dashboard:add-lexicon-alias', (_event, term: string, alias: string) => {
+    const res = store.addLexiconAlias(term, alias);
+    broadcastSnapshot();
+    return {
+      ok: res.ok,
+      error: res.error,
+      snapshot: getDashboardSnapshot(),
+    };
+  });
+
+  ipcMain.handle('dashboard:remove-lexicon-alias', (_event, term: string, alias: string) => {
+    store.removeLexiconAlias(term, alias);
+    broadcastSnapshot();
+    return getDashboardSnapshot();
+  });
+
+  ipcMain.handle('dashboard:set-self-test-active', (_event, active: boolean) => {
+    micSelfTestActive = Boolean(active);
+  });
+
+  ipcMain.handle(
+    'dashboard:test-transcribe',
+    async (_event, payload: { bytes: Uint8Array; sampleRate: number }) => {
+      if (!payload || !payload.bytes || payload.bytes.byteLength === 0) {
+        return { ok: false, text: '', message: '未采集到音频，请重试' };
+      }
+      const copied = new Uint8Array(payload.bytes.byteLength);
+      copied.set(payload.bytes);
+      const samples = new Float32Array(copied.buffer);
+      const sampleRate = payload.sampleRate || 16000;
+      const gate = evaluateSpeechGate(samples, sampleRate);
+      if (!gate.hasSpeech) {
+        return { ok: false, text: '', message: '未检测到有效语音，请靠近麦克风后再试' };
+      }
+      try {
+        const res = await asrEngine.transcribe(samples, sampleRate, { timeoutMs: 15000 });
+        if (!res.text) {
+          return { ok: false, text: '', message: '未识别到文字，请重试' };
+        }
+        const aliased = applyLexiconAliases(res.text, store.getSettings().personalLexicon);
+        return { ok: true, text: aliased };
+      } catch (err) {
+        return {
+          ok: false,
+          text: '',
+          message: err instanceof Error ? err.message : String(err),
+        };
+      }
+    },
+  );
+
   ipcMain.handle('dashboard:toggle-paused', () => {
     paused = !paused;
     bridge.setPaused(paused);
-    if (paused && stateMachine.isRecording()) {
+    if (paused && stateMachine.isCancellable()) {
       stateMachine.handleEscape();
     }
     broadcastSnapshot();
@@ -418,26 +642,33 @@ function registerIpcHandlers(): void {
     clipboard.writeText(text || '');
   });
 
+  ipcMain.handle('dashboard:copy-last-result', (_event, kind: 'polished' | 'raw') => {
+    const rec = recoverableStore.get();
+    if (!rec) return false;
+    clipboard.writeText(kind === 'raw' ? rec.rawTranscript : rec.polishedText);
+    return true;
+  });
+
+  ipcMain.handle('dashboard:delete-history-record', (_event, id: string) => {
+    store.deleteHistoryRecord(id);
+    broadcastSnapshot();
+    return getDashboardSnapshot();
+  });
+
   ipcMain.handle('dashboard:clear-history', () => {
     store.clearHistory();
+    recoverableStore.clear();
     broadcastSnapshot();
     return getDashboardSnapshot();
   });
 
   ipcMain.handle('dashboard:setup-ollama-and-model', async (_event, model: string) => {
-    const targetModel = (model || store.getSettings().ollamaModel).trim();
-    store.updateSettings({ ollamaModel: targetModel, polishingMode: 'ollama' });
-    polisher.updateConfig({ model: targetModel });
-    broadcastSnapshot();
-
-    const result = await ollamaManager.setupOllamaAndModel(targetModel, (ev) => {
-      broadcastSetupProgress(ev);
-    });
-
+    const result = await setupJobManager.startSetup(model);
     if (result.ok) {
-      store.updateSettings({ onboardingCompleted: true, polishingMode: 'ollama' });
+      await refreshHealthAndConflict();
+    } else {
+      broadcastSnapshot();
     }
-    await refreshHealthAndConflict();
     return {
       ok: result.ok,
       error: result.error,
@@ -446,14 +677,18 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('dashboard:cancel-setup', () => {
-    ollamaManager.cancel();
+    setupJobManager.invalidateActiveJob();
+    broadcastSnapshot();
   });
 
   ipcMain.handle('dashboard:complete-onboarding', (_event, mode: PolishingMode) => {
+    setupJobManager.invalidateActiveJob();
+    setupProgress = null;
     store.updateSettings({
       polishingMode: mode === 'offline_only' ? 'offline_only' : 'ollama',
       onboardingCompleted: true,
     });
+    void refreshHealthAndConflict();
     broadcastSnapshot();
     return getDashboardSnapshot();
   });
@@ -493,21 +728,35 @@ function bootstrap(): void {
       mainDir: __dirname,
     });
 
-    // Allow microphone access for the local HUD renderer
-    session.defaultSession.setPermissionRequestHandler((_wc, permission, callback) => {
-      if (permission === 'media') {
-        callback(true);
-      } else {
+    // B06 + F2: Grant audio-only media permission to trusted local HUD,
+    // and to dashboardWindow ONLY while explicit mic self-test is active.
+    session.defaultSession.setPermissionRequestHandler((wc, permission, callback, details) => {
+      if (permission !== 'media') {
         callback(false);
+        return;
       }
+      const isTrustedHud = Boolean(hudWindow && !hudWindow.isDestroyed() && wc === hudWindow.webContents);
+      const isTrustedSelfTest = Boolean(
+        micSelfTestActive &&
+          dashboardWindow &&
+          !dashboardWindow.isDestroyed() &&
+          wc === dashboardWindow.webContents,
+      );
+      const url = wc.getURL() || '';
+      const mediaTypes = (details as { mediaTypes?: string[] } | undefined)?.mediaTypes;
+      const isAudioOnly = !mediaTypes || (mediaTypes.length > 0 && mediaTypes.every((t) => t === 'audio'));
+      callback((isTrustedHud || isTrustedSelfTest) && url.startsWith('file://') && isAudioOnly);
     });
 
     store = new LocalStore(app.getPath('userData'));
     const settings = store.getSettings();
     applyLaunchAtStartup(settings.launchAtStartup);
 
-    asrEngine = new AsrEngine(runtimePaths.senseVoiceDir);
-    asrEngine.init();
+    asrEngine = new AsrWorkerClient({
+      workerScriptPath: runtimePaths.asrWorkerJs,
+      modelDir: runtimePaths.senseVoiceDir,
+    });
+    asrEngine.start();
 
     polisher = new OllamaPolisher({
       baseUrl: settings.ollamaBaseUrl,
@@ -515,9 +764,30 @@ function bootstrap(): void {
       vramPolicy: settings.vramPolicy,
     });
     ollamaManager = new OllamaManager({ baseUrl: settings.ollamaBaseUrl });
+    setupJobManager = new SetupJobManager(ollamaManager, store, {
+      onProgress: (ev) => broadcastSetupProgress(ev),
+      onSyncRuntime: (committed) => {
+        polisher.updateConfig({
+          baseUrl: committed.ollamaBaseUrl,
+          model: committed.ollamaModel,
+          vramPolicy: committed.vramPolicy,
+        });
+        ollamaManager.updateBaseUrl(committed.ollamaBaseUrl);
+      },
+      onCommitted: async () => {
+        await refreshHealthAndConflict();
+      },
+    });
 
     bridge = createPlatformBridge(runtimePaths);
     injector = new ClipboardInjector(bridge, 150);
+    recoverableStore = new RecoverableResultStore({
+      onChanged: () => {
+        if (trayController) {
+          broadcastSnapshot();
+        }
+      },
+    });
 
     stateMachine = new TriggerStateMachine(
       {
@@ -525,6 +795,7 @@ function bootstrap(): void {
           bridge.setRecording(
             phase === 'pressing' || phase === 'hold' || phase === 'hands_free',
           );
+          bridge.setCancellable(phase !== 'idle' && phase !== 'injecting');
           if (phase === 'idle') {
             if (hudToastTimer === null) {
               sendHudState({ phase, visible: false });
@@ -541,29 +812,79 @@ function bootstrap(): void {
         onStartDictation(fgApp: ForegroundAppInfo) {
           activeApp = fgApp;
           dictationStartTime = Date.now();
-          if (store.getSettings().polishingMode === 'ollama') {
+          const session = sessionCoordinator.beginSession({
+            pid: fgApp.pid ?? 0,
+            windowId: fgApp.windowId ?? '',
+            focusControlId: fgApp.focusControlId,
+            processName: fgApp.processName,
+            bundleId: fgApp.bundleId,
+            windowTitle: fgApp.windowTitle,
+          });
+          if (session && store.getSettings().polishingMode === 'ollama') {
             // Async VRAM warmup while user is speaking
             void polisher.warmup();
           }
-          hudWindow?.webContents.send('hud:capture-start');
         },
         onFinishDictation() {
-          hudWindow?.webContents.send('hud:capture-stop');
+          sessionCoordinator.requestStop();
         },
         onCancelDictation() {
-          hudWindow?.webContents.send('hud:capture-cancel');
+          sessionCoordinator.cancelActiveSession('user_cancelled');
           showHudToast('已取消口述', 'info', 1200);
         },
       },
       { holdThresholdMs: settings.holdThresholdMs },
     );
 
+    sessionCoordinator = new DictationSessionCoordinator(
+      stateMachine,
+      {
+        sendStartCapture(payload) {
+          hudWindow?.webContents.send('hud:capture-start', payload);
+        },
+        sendStopCapture(sessionId) {
+          hudWindow?.webContents.send('hud:capture-stop', sessionId);
+        },
+        sendCancelCapture(sessionId) {
+          hudWindow?.webContents.send('hud:capture-cancel', sessionId);
+        },
+        onAudioReady(session, samples, sampleRate) {
+          return handleSessionAudioReady(session, samples, sampleRate);
+        },
+        onSessionError(_sessionId, _reason, message) {
+          bridge.setRecording(false);
+          bridge.setCancellable(false);
+          showHudToast(message, 'error', 3500);
+          broadcastSnapshot();
+        },
+      },
+      {
+        getCaptureOptions: () => {
+          const current = store.getSettings();
+          return {
+            deviceId: current.audioInputDeviceId ?? null,
+            maxDurationMs: (current.maxDictationSeconds ?? 120) * 1000,
+          };
+        },
+      },
+    );
+
     trayController = new TrayController({
       onOpenDashboard: () => openDashboardWindow(),
+      onCopyLastResult: (kind) => {
+        const rec = recoverableStore.get();
+        if (!rec) return;
+        clipboard.writeText(kind === 'raw' ? rec.rawTranscript : rec.polishedText);
+        showHudToast(
+          kind === 'raw' ? '已复制上次原始转写' : '已复制上次精修结果',
+          'info',
+          1600,
+        );
+      },
       onTogglePaused: () => {
         paused = !paused;
         bridge.setPaused(paused);
-        if (paused && stateMachine.isRecording()) {
+        if (paused && stateMachine.isCancellable()) {
           stateMachine.handleEscape();
         }
         broadcastSnapshot();
@@ -574,7 +895,10 @@ function bootstrap(): void {
         broadcastSnapshot();
       },
       onSetPolishingMode: (mode) => {
+        setupJobManager.invalidateActiveJob();
+        setupProgress = null;
         store.updateSettings({ polishingMode: mode });
+        void refreshHealthAndConflict();
         broadcastSnapshot();
       },
       onToggleLaunchAtStartup: (enabled) => {
@@ -590,7 +914,10 @@ function bootstrap(): void {
       },
       onQuit: () => {
         isQuitting = true;
+        micSelfTestActive = false;
+        recoverableStore?.clear();
         ollamaManager.cancel();
+        asrEngine.stop();
         bridge.stop();
         trayController.destroy();
         app.quit();
@@ -626,7 +953,7 @@ function bootstrap(): void {
       console.log(
         `[Keyno] Key event: ${ev.key} ${ev.state} (app=${ev.app.processName || 'unknown'})`,
       );
-      if (paused) return;
+      if (paused || micSelfTestActive) return;
       if (ev.key === 'Trigger') {
         if (ev.state === 'down') {
           stateMachine.handleTriggerDown(ev.app);
@@ -641,6 +968,11 @@ function bootstrap(): void {
     bridge.on('error', (err: Error) => {
       console.error(`[Keyno] Bridge error: ${err.message}`);
       showHudToast(`热键桥接异常：${err.message}`, 'error', 4500);
+      broadcastSnapshot();
+    });
+
+    bridge.on('exit', () => {
+      sessionCoordinator.handleBridgeExit();
       broadcastSnapshot();
     });
 
@@ -665,7 +997,10 @@ function bootstrap(): void {
 
   app.on('before-quit', () => {
     isQuitting = true;
+    micSelfTestActive = false;
+    recoverableStore?.clear();
     ollamaManager?.cancel();
+    asrEngine?.stop();
     bridge?.stop();
   });
 }

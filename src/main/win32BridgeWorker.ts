@@ -72,6 +72,12 @@ const SendInput = user32.func(
 const GetAsyncKeyState = user32.func(
   'int16 __stdcall GetAsyncKeyState(int vKey)',
 );
+const GetClipboardSequenceNumber = user32.func(
+  'uint32 __stdcall GetClipboardSequenceNumber()',
+);
+const GetGUIThreadInfo = user32.func(
+  'bool __stdcall GetGUIThreadInfo(uint32 idThread, uint8* pgui)',
+);
 
 const GetModuleHandleW = kernel32.func(
   'void* __stdcall GetModuleHandleW(void* lpModuleName)',
@@ -89,6 +95,7 @@ const CloseHandle = kernel32.func(
 let hookId: unknown = null;
 let paused = false;
 let recording = false;
+let cancellable = false;
 let triggerVk = VK_RMENU;
 let triggerDown = false;
 let escapeSwallowed = false;
@@ -108,13 +115,36 @@ function utf16BufferToString(arr: Uint16Array, length?: number): string {
   return Buffer.from(arr.buffer, arr.byteOffset, end * 2).toString('utf16le');
 }
 
-function getForegroundAppInfo(): { appName: string; windowTitle: string } {
+interface Win32TargetInfo {
+  pid: number;
+  windowId: string;
+  focusControlId?: string;
+  appName: string;
+  windowTitle: string;
+}
+
+function pointerToId(ptr: unknown): string {
+  if (!ptr) return '';
+  try {
+    const addr = koffi.address(ptr);
+    if (!addr || addr === 0n || addr === 0) return '';
+    return `0x${BigInt(addr).toString(16)}`;
+  } catch {
+    return String(ptr);
+  }
+}
+
+function getForegroundAppInfo(): Win32TargetInfo {
+  let pid = 0;
+  let windowId = '';
+  let focusControlId: string | undefined;
   let appName = '';
   let windowTitle = '';
 
   try {
     const hwnd = GetForegroundWindow();
-    if (!hwnd) return { appName, windowTitle };
+    if (!hwnd) return { pid, windowId, appName, windowTitle };
+    windowId = pointerToId(hwnd);
 
     const titleBuf = new Uint16Array(256);
     const titleLen = GetWindowTextW(hwnd, titleBuf, titleBuf.length);
@@ -123,8 +153,26 @@ function getForegroundAppInfo(): { appName: string; windowTitle: string } {
     }
 
     const pidOut = [0];
-    GetWindowThreadProcessId(hwnd, pidOut);
-    const pid = pidOut[0];
+    const threadId = GetWindowThreadProcessId(hwnd, pidOut);
+    pid = pidOut[0] || 0;
+
+    // Best-effort native focus control handle via GetGUIThreadInfo (x64 GUITHREADINFO size = 72 bytes)
+    if (threadId > 0) {
+      try {
+        const guiBuf = Buffer.alloc(72);
+        guiBuf.writeUInt32LE(72, 0); // cbSize
+        if (GetGUIThreadInfo(threadId, guiBuf)) {
+          // On x64: cbSize(0..4), flags(4..8), hwndActive(8..16), hwndFocus(16..24)
+          const focusAddr = guiBuf.readBigUInt64LE(16);
+          if (focusAddr !== 0n) {
+            focusControlId = `0x${focusAddr.toString(16)}`;
+          }
+        }
+      } catch {
+        // Best-effort
+      }
+    }
+
     if (pid > 0) {
       const hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
       if (hProc) {
@@ -145,7 +193,23 @@ function getForegroundAppInfo(): { appName: string; windowTitle: string } {
     // Best-effort lookup
   }
 
-  return { appName, windowTitle };
+  return { pid, windowId, focusControlId, appName, windowTitle };
+}
+
+function matchesExpectedTarget(
+  expected: Record<string, unknown> | undefined,
+  actual: Win32TargetInfo,
+): boolean {
+  if (!expected) return true;
+  const expPid = Number(expected.pid ?? 0);
+  const expWin = String(expected.windowId ?? '');
+  if (!expPid || !expWin || !actual.pid || !actual.windowId) return false;
+  if (expPid !== actual.pid || expWin !== actual.windowId) return false;
+  const expFocus = typeof expected.focusControlId === 'string' ? expected.focusControlId : '';
+  if (expFocus && actual.focusControlId && expFocus !== actual.focusControlId) {
+    return false;
+  }
+  return true;
 }
 
 function writeKeyInput(buf: Buffer, index: number, vk: number, flags: number): void {
@@ -157,7 +221,7 @@ function writeKeyInput(buf: Buffer, index: number, vk: number, flags: number): v
   buf.writeUInt32LE(0, base + 16); // ki.time
 }
 
-function sendCtrlV(): void {
+function sendCtrlV(): { sent: number; expected: number } {
   const events: Array<{ vk: number; flags: number }> = [];
 
   if ((GetAsyncKeyState(VK_RMENU) & 0x8000) !== 0) {
@@ -179,7 +243,8 @@ function sendCtrlV(): void {
   for (let i = 0; i < events.length; i++) {
     writeKeyInput(buf, i, events[i].vk, events[i].flags);
   }
-  SendInput(events.length, buf, 40);
+  const sent = Number(SendInput(events.length, buf, 40));
+  return { sent, expected: events.length };
 }
 
 function checkProcessRunning(name: string): void {
@@ -225,6 +290,9 @@ const hookCallback = koffi.register(
                   type: 'key',
                   key: 'RightAlt',
                   state: 'down',
+                  pid: info.pid,
+                  windowId: info.windowId,
+                  focusControlId: info.focusControlId,
                   appName: info.appName,
                   windowTitle: info.windowTitle,
                 });
@@ -239,7 +307,7 @@ const hookCallback = koffi.register(
               return 1;
             }
           } else if (vk === VK_ESCAPE) {
-            if (isDown && recording) {
+            if (isDown && (recording || cancellable)) {
               escapeSwallowed = true;
               emit({ type: 'key', key: 'Escape', state: 'down' });
               return 1;
@@ -306,7 +374,12 @@ rl.on('line', (line) => {
       emit({ type: 'ack', cmd: 'set_paused', paused });
     } else if (cmd === 'set_recording') {
       recording = Boolean(cmdObj.recording);
-      if (!recording) {
+      if (!recording && !cancellable) {
+        escapeSwallowed = false;
+      }
+    } else if (cmd === 'set_cancellable') {
+      cancellable = Boolean(cmdObj.cancellable);
+      if (!recording && !cancellable) {
         escapeSwallowed = false;
       }
     } else if (cmd === 'set_trigger_vk') {
@@ -318,9 +391,81 @@ rl.on('line', (line) => {
       emit({ type: 'ack', cmd: 'set_trigger_vk', vk: triggerVk });
     } else if (cmd === 'check_process') {
       checkProcessRunning(String(cmdObj.name ?? ''));
+    } else if (cmd === 'get_foreground') {
+      const requestId = String(cmdObj.requestId ?? '');
+      const info = getForegroundAppInfo();
+      emit({
+        type: 'foreground',
+        requestId,
+        target: {
+          pid: info.pid,
+          windowId: info.windowId,
+          focusControlId: info.focusControlId,
+          processName: info.appName,
+          windowTitle: info.windowTitle,
+        },
+      });
+    } else if (cmd === 'get_clipboard_seq') {
+      const requestId = String(cmdObj.requestId ?? '');
+      const seq = Number(GetClipboardSequenceNumber());
+      emit({ type: 'clipboard_seq', requestId, seq });
     } else if (cmd === 'paste') {
-      sendCtrlV();
-      emit({ type: 'ack', cmd: 'paste' });
+      const requestId = String(cmdObj.requestId ?? '');
+      const expectedTarget =
+        cmdObj.expectedTarget && typeof cmdObj.expectedTarget === 'object'
+          ? (cmdObj.expectedTarget as Record<string, unknown>)
+          : undefined;
+      const expectedSeq =
+        typeof cmdObj.expectedSeq === 'number' ? cmdObj.expectedSeq : null;
+
+      if (expectedTarget) {
+        const current = getForegroundAppInfo();
+        if (!matchesExpectedTarget(expectedTarget, current)) {
+          emit({
+            type: 'ack',
+            cmd: 'paste',
+            requestId,
+            status: 'not_sent',
+            reason: 'target_changed',
+          });
+          return;
+        }
+      }
+
+      if (expectedSeq !== null) {
+        const currentSeq = Number(GetClipboardSequenceNumber());
+        if (currentSeq !== expectedSeq) {
+          emit({
+            type: 'ack',
+            cmd: 'paste',
+            requestId,
+            status: 'not_sent',
+            reason: 'clipboard_changed',
+          });
+          return;
+        }
+      }
+
+      const { sent, expected } = sendCtrlV();
+      if (sent === expected) {
+        emit({ type: 'ack', cmd: 'paste', requestId, status: 'sent' });
+      } else if (sent === 0) {
+        emit({
+          type: 'ack',
+          cmd: 'paste',
+          requestId,
+          status: 'not_sent',
+          reason: 'send_input_zero',
+        });
+      } else {
+        emit({
+          type: 'ack',
+          cmd: 'paste',
+          requestId,
+          status: 'uncertain',
+          reason: `send_input_partial:${sent}/${expected}`,
+        });
+      }
     } else if (cmd === 'exit') {
       cleanupAndExit(0);
     }

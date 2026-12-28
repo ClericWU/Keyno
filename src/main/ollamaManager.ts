@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { SetupProgressEvent } from '../shared/types';
+import { createLoopbackFetch, normalizeLoopbackBaseUrl } from './urlPolicy';
 
 export interface OllamaPullChunk {
   status?: string;
@@ -39,14 +40,24 @@ export function parseOllamaPullLine(line: string): {
 }
 
 export class OllamaManager {
-  private readonly baseUrl: string;
-  private readonly fetchFn: typeof fetch;
+  private baseUrl: string;
+  private readonly rawFetchFn: typeof fetch;
+  private readonly loopbackFetchFn: typeof fetch;
   private activeAbort: AbortController | null = null;
   private running = false;
 
   constructor(options?: { baseUrl?: string; fetchFn?: typeof fetch }) {
-    this.baseUrl = (options?.baseUrl ?? 'http://127.0.0.1:11434').replace(/\/+$/, '');
-    this.fetchFn = options?.fetchFn ?? fetch;
+    this.baseUrl = normalizeLoopbackBaseUrl(options?.baseUrl);
+    this.rawFetchFn = options?.fetchFn ?? fetch;
+    this.loopbackFetchFn = createLoopbackFetch(this.rawFetchFn);
+  }
+
+  public getBaseUrl(): string {
+    return this.baseUrl;
+  }
+
+  public updateBaseUrl(baseUrl: string): void {
+    this.baseUrl = normalizeLoopbackBaseUrl(baseUrl, this.baseUrl);
   }
 
   public isSetupRunning(): boolean {
@@ -95,17 +106,43 @@ export class OllamaManager {
   }
 
   public async isServerRunning(): Promise<boolean> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 2500);
     try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 2500);
-      const res = await this.fetchFn(`${this.baseUrl}/api/tags`, {
+      const res = await this.loopbackFetchFn(`${this.baseUrl}/api/tags`, {
         method: 'GET',
         signal: controller.signal,
       });
-      clearTimeout(timer);
-      return res.ok;
+      if (!res.ok) return false;
+      // Drain/parse body under the same timeout guard
+      await res.text();
+      return true;
     } catch {
       return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  public async verifyModelPresent(modelName: string, signal?: AbortSignal): Promise<boolean> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3000);
+    const onAbort = () => controller.abort();
+    signal?.addEventListener('abort', onAbort, { once: true });
+    try {
+      const res = await this.loopbackFetchFn(`${this.baseUrl}/api/tags`, {
+        method: 'GET',
+        signal: controller.signal,
+      });
+      if (!res.ok) return false;
+      const data = (await res.json()) as { models?: Array<{ name?: string }> };
+      const models = data.models ?? [];
+      return models.some((m) => m.name === modelName || m.name === `${modelName}:latest`);
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
     }
   }
 
@@ -190,7 +227,7 @@ export class OllamaManager {
       running: true,
     });
 
-    const res = await this.fetchFn(`${this.baseUrl}/api/pull`, {
+    const res = await this.loopbackFetchFn(`${this.baseUrl}/api/pull`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name: modelName, stream: true }),
@@ -204,6 +241,27 @@ export class OllamaManager {
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
+    let validLines = 0;
+    let sawSuccess = false;
+
+    const processLine = (line: string) => {
+      const parsed = parseOllamaPullLine(line);
+      if (!parsed) return;
+      validLines += 1;
+      if (parsed.error) {
+        throw new Error(parsed.error);
+      }
+      if (parsed.status.trim().toLowerCase() === 'success') {
+        sawSuccess = true;
+      }
+      const pctLabel = parsed.percent !== null ? ` (${parsed.percent}%)` : '';
+      onProgress({
+        stage: 'pulling_model',
+        message: `正在拉取 ${modelName}：${parsed.status}${pctLabel}`,
+        percent: parsed.percent,
+        running: true,
+      });
+    };
 
     while (true) {
       const { done, value } = await reader.read();
@@ -213,26 +271,20 @@ export class OllamaManager {
       buffer = lines.pop() ?? '';
 
       for (const line of lines) {
-        const parsed = parseOllamaPullLine(line);
-        if (!parsed) continue;
-        if (parsed.error) {
-          throw new Error(parsed.error);
-        }
-        const pctLabel = parsed.percent !== null ? ` (${parsed.percent}%)` : '';
-        onProgress({
-          stage: 'pulling_model',
-          message: `正在拉取 ${modelName}：${parsed.status}${pctLabel}`,
-          percent: parsed.percent,
-          running: true,
-        });
+        processLine(line);
       }
     }
 
+    buffer += decoder.decode();
     if (buffer.trim()) {
-      const parsed = parseOllamaPullLine(buffer);
-      if (parsed?.error) {
-        throw new Error(parsed.error);
-      }
+      processLine(buffer);
+    }
+
+    if (validLines === 0) {
+      throw new Error('拉取模型响应为空或格式无效，请重试');
+    }
+    if (!sawSuccess) {
+      throw new Error('模型拉取未收到完成确认（连接可能已中断），请重试');
     }
   }
 
@@ -259,6 +311,11 @@ export class OllamaManager {
       }
 
       await this.pullModel(modelName, onProgress, signal);
+
+      const verified = await this.verifyModelPresent(modelName, signal);
+      if (!verified) {
+        throw new Error(`模型 ${modelName} 拉取完成后未在本地模型列表中找到，请重试`);
+      }
 
       onProgress({
         stage: 'done',
@@ -401,7 +458,7 @@ export class OllamaManager {
       running: true,
     });
 
-    const res = await this.fetchFn(url, { redirect: 'follow', signal });
+    const res = await this.rawFetchFn(url, { redirect: 'follow', signal });
     if (!res.ok || !res.body) {
       throw new Error(`下载失败（HTTP ${res.status}）`);
     }

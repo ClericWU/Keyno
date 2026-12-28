@@ -43,6 +43,10 @@ export class TriggerStateMachine {
     return this.phase === 'pressing' || this.phase === 'hold' || this.phase === 'hands_free';
   }
 
+  public isCancellable(): boolean {
+    return this.phase !== 'idle' && this.phase !== 'injecting';
+  }
+
   public setHoldThresholdMs(ms: number): void {
     this.holdThresholdMs = Math.max(100, Math.min(1500, ms));
   }
@@ -83,10 +87,18 @@ export class TriggerStateMachine {
   }
 
   public handleEscape(): void {
-    if (this.isRecording()) {
+    if (this.isCancellable()) {
       this.clearHoldTimer();
       this.transition('idle');
       this.callbacks.onCancelDictation();
+    }
+  }
+
+  public handleMaxDurationReached(): void {
+    if (this.isRecording()) {
+      this.clearHoldTimer();
+      this.transition('transcribing');
+      this.callbacks.onFinishDictation();
     }
   }
 
