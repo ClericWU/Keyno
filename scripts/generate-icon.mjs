@@ -185,4 +185,55 @@ const ico = buildIco(entries);
 fs.writeFileSync(path.join(buildDir, 'icon.ico'), ico);
 fs.writeFileSync(path.join(buildDir, 'icon.png'), png512);
 
-console.log('[generate-icon] Generated build/icon.ico and build/icon.png');
+// Microsoft Store (APPX / MSIX) required tile assets
+const appxDir = path.join(buildDir, 'appx');
+fs.mkdirSync(appxDir, { recursive: true });
+
+function renderWideBannerRgba(width, height) {
+  const buf = Buffer.alloc(width * height * 4);
+  const emblemSize = Math.round(height * 0.72);
+  const emblem = renderKeynoIconRgba(emblemSize);
+  const offsetX = Math.floor((width - emblemSize) / 2);
+  const offsetY = Math.floor((height - emblemSize) / 2);
+
+  // Fill solid deep emerald background (#0f766e)
+  for (let i = 0; i < width * height; i++) {
+    buf[i * 4] = 15;
+    buf[i * 4 + 1] = 118;
+    buf[i * 4 + 2] = 110;
+    buf[i * 4 + 3] = 255;
+  }
+
+  // Alpha-blend centered emblem
+  for (let y = 0; y < emblemSize; y++) {
+    for (let x = 0; x < emblemSize; x++) {
+      const srcIdx = (y * emblemSize + x) * 4;
+      const dstIdx = ((y + offsetY) * width + (x + offsetX)) * 4;
+      const a = emblem[srcIdx + 3] / 255;
+      buf[dstIdx] = Math.round(buf[dstIdx] * (1 - a) + emblem[srcIdx] * a);
+      buf[dstIdx + 1] = Math.round(buf[dstIdx + 1] * (1 - a) + emblem[srcIdx + 1] * a);
+      buf[dstIdx + 2] = Math.round(buf[dstIdx + 2] * (1 - a) + emblem[srcIdx + 2] * a);
+      buf[dstIdx + 3] = 255;
+    }
+  }
+  return buf;
+}
+
+fs.writeFileSync(
+  path.join(appxDir, 'StoreLogo.png'),
+  encodePng(50, 50, renderKeynoIconRgba(50)),
+);
+fs.writeFileSync(
+  path.join(appxDir, 'Square44x44Logo.png'),
+  encodePng(44, 44, renderKeynoIconRgba(44)),
+);
+fs.writeFileSync(
+  path.join(appxDir, 'Square150x150Logo.png'),
+  encodePng(150, 150, renderKeynoIconRgba(150)),
+);
+fs.writeFileSync(
+  path.join(appxDir, 'Wide310x150Logo.png'),
+  encodePng(310, 150, renderWideBannerRgba(310, 150)),
+);
+
+console.log('[generate-icon] Generated build/icon.ico, build/icon.png, and build/appx/*');

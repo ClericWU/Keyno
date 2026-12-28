@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import readline from 'node:readline';
-import { InjectionOutcome, MacTriggerKey, TargetContext } from '../shared/types';
+import { InjectionOutcome, MacTriggerKey, TargetContext, WindowBounds } from '../shared/types';
 import {
   BridgeKeyEvent,
   BridgePermissionStatus,
@@ -17,6 +17,28 @@ export type { BridgeKeyEvent };
 interface PendingPaste {
   resolve: (result: PasteAttemptResult) => void;
   timer: ReturnType<typeof setTimeout>;
+}
+
+function parseWindowBounds(raw: unknown): WindowBounds | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const r = raw as Record<string, unknown>;
+  if (
+    typeof r.x === 'number' &&
+    typeof r.y === 'number' &&
+    typeof r.width === 'number' &&
+    typeof r.height === 'number' &&
+    r.width > 0 &&
+    r.height > 0
+  ) {
+    return {
+      x: r.x,
+      y: r.y,
+      width: r.width,
+      height: r.height,
+      coordinateSpace: r.coordinateSpace === 'physical' ? 'physical' : 'dip',
+    };
+  }
+  return undefined;
 }
 
 export class Win32BridgeClient extends EventEmitter implements PlatformBridge {
@@ -280,6 +302,7 @@ export class Win32BridgeClient extends EventEmitter implements PlatformBridge {
           windowId: typeof msg.windowId === 'string' ? msg.windowId : undefined,
           focusControlId:
             typeof msg.focusControlId === 'string' ? msg.focusControlId : undefined,
+          windowBounds: parseWindowBounds(msg.windowBounds),
         },
       };
       this.emit('key', ev);
@@ -300,6 +323,7 @@ export class Win32BridgeClient extends EventEmitter implements PlatformBridge {
               typeof t.focusControlId === 'string' ? t.focusControlId : undefined,
             processName: String(t.processName ?? ''),
             windowTitle: typeof t.windowTitle === 'string' ? t.windowTitle : undefined,
+            windowBounds: parseWindowBounds(t.windowBounds),
           });
         } else {
           pending.resolve(null);

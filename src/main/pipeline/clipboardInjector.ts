@@ -4,8 +4,6 @@ import { InjectionResult, TargetContext } from '../../shared/types';
 import { PastePerformer } from '../bridge/platformBridge';
 import { isSameTarget } from '../targetContext';
 
-export const KEYNO_OWNERSHIP_FORMAT = 'application/x-keyno-ownership';
-
 const PROTECTED_FILE_FORMATS = new Set([
   'filenamew',
   'filename',
@@ -30,9 +28,7 @@ export interface ClipboardAdapter {
   readHTML(): string;
   readRTF(): string;
   readImage(): NativeImage | null;
-  readBuffer(format: string): Buffer;
   write(data: Electron.Data): void;
-  writeBuffer(format: string, buffer: Buffer): void;
   clear(): void;
 }
 
@@ -46,21 +42,7 @@ function createElectronClipboardAdapter(): ClipboardAdapter {
       const img = clipboard.readImage();
       return img && !img.isEmpty() ? img : null;
     },
-    readBuffer: (format: string) => {
-      try {
-        return clipboard.readBuffer(format);
-      } catch {
-        return Buffer.alloc(0);
-      }
-    },
     write: (data: Electron.Data) => clipboard.write(data),
-    writeBuffer: (format: string, buffer: Buffer) => {
-      try {
-        clipboard.writeBuffer(format, buffer);
-      } catch {
-        // Best-effort custom format marker
-      }
-    },
     clear: () => clipboard.clear(),
   };
 }
@@ -81,10 +63,7 @@ export function inspectClipboardSafety(
   );
 
   // Non-empty clipboard with zero restorable text/html/rtf/image -> proprietary binary object
-  const nonMarkerFormats = formats.filter(
-    (f) => f.trim().toLowerCase() !== KEYNO_OWNERSHIP_FORMAT,
-  );
-  if (nonMarkerFormats.length > 0 && !hasRestorableContent) {
+  if (formats.length > 0 && !hasRestorableContent) {
     return { safe: false, reason: 'clipboard_proprietary' };
   }
 
@@ -106,8 +85,8 @@ export interface ClipboardInjectorOptions {
  * Safely injects text via system clipboard with:
  * - Protected format detection (file lists & proprietary binary objects -> not_sent / F1)
  * - Target identity verification before write and inside native bridge before keystroke
- * - Ownership token + OS clipboard sequence number tracking so user copies are never overwritten
- * - Snapshot & ownership state held in main process (survives bridge exit)
+ * - OS clipboard sequence number + text verification (without destructive secondary writeBuffer calls)
+ * - Snapshot held in main process (survives bridge exit)
  */
 export class ClipboardInjector {
   private readonly restoreDelayMs: number;
@@ -156,25 +135,7 @@ export class ClipboardInjector {
     }
 
     const requestId = crypto.randomUUID();
-    const ownershipToken = crypto.randomUUID();
-
-    // Write text + private ownership token marker
-    this.clip.write({ text });
-    this.clip.writeBuffer(KEYNO_OWNERSHIP_FORMAT, Buffer.from(ownershipToken, 'utf8'));
-
-    const seqAfterWrite = this.performer.getClipboardSequenceNumber
-      ? await this.performer.getClipboardSequenceNumber()
-      : null;
-
-    // Immediately verify ownership token after write to close the write->seq window
-    if (!this.matchesOwnershipMarker(ownershipToken, text)) {
-      return {
-        outcome: 'not_sent',
-        reason: 'clipboard_changed',
-        pasteRequestId: requestId,
-      };
-    }
-
+    let seqAfterWrite: number | null = null;
     let result: InjectionResult = {
       outcome: 'not_sent',
       reason: 'aborted',
@@ -182,14 +143,31 @@ export class ClipboardInjector {
     };
     let shouldWaitBeforeRestore = false;
 
+    // Write dictation text in a single Electron clipboard transaction
+    this.clip.write({ text });
+
     try {
+      seqAfterWrite = this.performer.getClipboardSequenceNumber
+        ? await this.performer.getClipboardSequenceNumber()
+        : null;
+
+      // Immediately verify text wasn't overwritten between write and seq query
+      if (this.clip.readText() !== text) {
+        result = {
+          outcome: 'not_sent',
+          reason: 'clipboard_changed',
+          pasteRequestId: requestId,
+        };
+        return result;
+      }
+
       // Brief yield so OS clipboard ownership settles before Ctrl+V / Cmd+V
       if (this.prePasteDelayMs > 0) {
         await this.delayFn(this.prePasteDelayMs);
       }
 
       // Re-verify clipboard ownership right before requesting paste
-      const stillOwned = await this.verifyStillOwned(ownershipToken, seqAfterWrite, text);
+      const stillOwned = await this.verifyStillOwned(seqAfterWrite, text);
       if (!stillOwned.owned) {
         result = {
           outcome: 'not_sent',
@@ -217,7 +195,6 @@ export class ClipboardInjector {
         requestId,
         expectedTarget,
         expectedSeq: seqAfterWrite,
-        ownershipToken,
       });
 
       result = {
@@ -239,7 +216,7 @@ export class ClipboardInjector {
       }
 
       try {
-        const ownership = await this.verifyStillOwned(ownershipToken, seqAfterWrite, text);
+        const ownership = await this.verifyStillOwned(seqAfterWrite, text);
         if (ownership.owned) {
           this.restoreSnapshot(snapshot);
         } else if (ownership.indeterminate) {
@@ -278,20 +255,11 @@ export class ClipboardInjector {
     }
   }
 
-  private matchesOwnershipMarker(expectedToken: string, expectedText: string): boolean {
-    const buf = this.clip.readBuffer(KEYNO_OWNERSHIP_FORMAT);
-    if (!buf || buf.length === 0) return false;
-    const token = buf.toString('utf8');
-    if (token !== expectedToken) return false;
-    return this.clip.readText() === expectedText;
-  }
-
   private async verifyStillOwned(
-    expectedToken: string,
     seqAfterWrite: number | null,
     expectedText: string,
   ): Promise<{ owned: boolean; indeterminate?: boolean; reason?: string }> {
-    if (!this.matchesOwnershipMarker(expectedToken, expectedText)) {
+    if (this.clip.readText() !== expectedText) {
       return { owned: false, reason: 'clipboard_changed' };
     }
 

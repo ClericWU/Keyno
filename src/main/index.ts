@@ -27,6 +27,7 @@ import {
   ActiveDictationSession,
   DictationSessionCoordinator,
 } from './dictationSession';
+import { computeHudBounds } from './hudPosition';
 import { OllamaManager } from './ollamaManager';
 import { AsrWorkerClient } from './pipeline/asrWorkerClient';
 import { ClipboardInjector } from './pipeline/clipboardInjector';
@@ -71,6 +72,7 @@ let macAccessibilityGranted = process.platform !== 'darwin';
 let setupProgress: SetupProgressEvent | null = null;
 
 let activeApp: ForegroundAppInfo = { processName: '', windowTitle: '' };
+let activeTargetBounds: import('../shared/types').WindowBounds | null = null;
 let dictationStartTime = 0;
 let hudToastTimer: ReturnType<typeof setTimeout> | null = null;
 let isQuitting = false;
@@ -141,15 +143,16 @@ function broadcastSetupProgress(progress: SetupProgressEvent): void {
   }
 }
 
-function positionHudWindow(): void {
+function positionHudWindow(targetBounds?: import('../shared/types').WindowBounds | null): void {
   if (!hudWindow || hudWindow.isDestroyed()) return;
-  const display = screen.getPrimaryDisplay();
-  const { x, y, width, height } = display.workArea;
-  const hudWidth = 440;
-  const hudHeight = 84;
-  const posX = Math.round(x + (width - hudWidth) / 2);
-  const posY = Math.round(y + height - hudHeight - 24);
-  hudWindow.setBounds({ x: posX, y: posY, width: hudWidth, height: hudHeight });
+  const bounds = computeHudBounds(
+    targetBounds !== undefined ? targetBounds : activeTargetBounds,
+    screen,
+    440,
+    84,
+    24,
+  );
+  hudWindow.setBounds(bounds);
 }
 
 function sendHudState(payload: HudStatePayload): void {
@@ -203,6 +206,7 @@ function showHudToast(
   hudToastTimer = setTimeout(() => {
     hudToastTimer = null;
     if (stateMachine.getPhase() === 'idle') {
+      activeTargetBounds = null;
       sendHudState({ phase: 'idle', visible: false });
     }
   }, durationMs);
@@ -230,8 +234,14 @@ function createHudWindow(): void {
 
   hudWindow.setAlwaysOnTop(true, 'screen-saver');
   hudWindow.setIgnoreMouseEvents(true);
-  hudWindow.webContents.on('console-message', (_e, level, message) => {
-    if (level >= 2) {
+  hudWindow.webContents.on('console-message', (eventOrDetails: unknown, level?: number, message?: string) => {
+    // Support both Electron 35+ Event<WebContentsConsoleMessageEventParams> and legacy signature
+    const details = eventOrDetails as { level?: string | number; message?: string } | undefined;
+    if (typeof details?.message === 'string') {
+      if (details.level === 'error' || details.level === 'warning' || Number(details.level) >= 2) {
+        console.error(`[Keyno HUD] ${details.message}`);
+      }
+    } else if (typeof level === 'number' && level >= 2 && message) {
       console.error(`[Keyno HUD] ${message}`);
     }
   });
@@ -435,8 +445,24 @@ async function handleSessionAudioReady(
 
     sessionCoordinator.finishSession(sessionId);
 
+    if (injection.outcome !== 'sent') {
+      console.log(
+        `[Keyno] Injection outcome=${injection.outcome} reason=${injection.reason ?? 'none'}`,
+      );
+    }
+
     if (injection.outcome === 'not_sent') {
-      showHudToast('未自动粘贴，可从托盘复制', 'warn', 3200);
+      const notSentMsg =
+        injection.reason === 'target_changed'
+          ? '目标窗口已切换，未自动粘贴，可从托盘复制'
+          : injection.reason === 'clipboard_file_list' || injection.reason === 'clipboard_proprietary'
+            ? '剪贴板含受保护内容，未自动粘贴，可从托盘复制'
+            : injection.reason === 'clipboard_changed'
+              ? '检测到新的复制内容，未自动粘贴，可从托盘复制'
+              : injection.reason === 'bridge_not_ready'
+                ? '热键桥接未就绪，未自动粘贴，可从托盘复制'
+                : '未自动粘贴，可从托盘复制';
+      showHudToast(notSentMsg, 'warn', 3200);
     } else if (injection.outcome === 'uncertain') {
       showHudToast('粘贴状态未知，请先检查目标窗口，避免重复粘贴', 'warn', 3800);
     } else if (injection.cleanupError) {
@@ -455,6 +481,8 @@ async function handleSessionAudioReady(
                 ? '缺少精修模型，已使用原稿清洗并发送'
                 : '精修模型未就绪，已使用原稿清洗并发送';
       showHudToast(fbMsg, 'warn', 2600);
+    } else {
+      activeTargetBounds = null;
     }
     broadcastSnapshot();
   } catch (err) {
@@ -811,6 +839,7 @@ function bootstrap(): void {
         },
         onStartDictation(fgApp: ForegroundAppInfo) {
           activeApp = fgApp;
+          activeTargetBounds = fgApp.windowBounds ?? null;
           dictationStartTime = Date.now();
           const session = sessionCoordinator.beginSession({
             pid: fgApp.pid ?? 0,
@@ -819,6 +848,7 @@ function bootstrap(): void {
             processName: fgApp.processName,
             bundleId: fgApp.bundleId,
             windowTitle: fgApp.windowTitle,
+            windowBounds: fgApp.windowBounds,
           });
           if (session && store.getSettings().polishingMode === 'ollama') {
             // Async VRAM warmup while user is speaking

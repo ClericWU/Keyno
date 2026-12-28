@@ -19,6 +19,7 @@
     "verify:pipeline": "npm run build:ts && node scripts/verify-pipeline.mjs",
     "dist:dir": "npm run build && electron-builder --win --dir --publish never",
     "dist:win": "npm run build && electron-builder --win nsis --publish never",
+    "dist:msix": "npm run build && electron-builder --win appx --x64 --publish never",
     "dist:mac": "npm run build && npm run build:mac-bridge && electron-builder --mac dmg --arm64 --publish never"
   },
   "dependencies": {
@@ -92,6 +93,15 @@
       "createStartMenuShortcut": true,
       "deleteAppDataOnUninstall": false,
       "artifactName": "Keyno-Setup-${version}.exe"
+    },
+    "appx": {
+      "identityName": "Cleric.Keyno",
+      "publisher": "CN=D2C6BCF3-7E1F-4C52-AF73-41528E9B7B88",
+      "publisherDisplayName": "Cleric",
+      "applicationId": "Keyno",
+      "displayName": "Keyno",
+      "backgroundColor": "#0f766e",
+      "artifactName": "Keyno-${version}-${arch}.appx"
     },
     "mac": {
       "target": [

@@ -17,6 +17,14 @@ export type DictationPhase =
   | 'polishing'
   | 'injecting';
 
+export interface WindowBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  coordinateSpace?: 'physical' | 'dip';
+}
+
 export interface TargetContext {
   pid: number;
   windowId: string;
@@ -24,6 +32,7 @@ export interface TargetContext {
   processName: string;
   bundleId?: string;
   windowTitle?: string;
+  windowBounds?: WindowBounds;
 }
 
 export interface ForegroundAppInfo {
@@ -33,6 +42,7 @@ export interface ForegroundAppInfo {
   windowId?: string;
   focusControlId?: string;
   bundleId?: string;
+  windowBounds?: WindowBounds;
 }
 
 export type InjectionOutcome = 'sent' | 'not_sent' | 'uncertain';

@@ -33,11 +33,12 @@ struct MacTargetInfo {
     let processName: String
     let bundleId: String
     let windowTitle: String
+    let windowBounds: [String: Any]?
 }
 
 func frontmostTargetInfo() -> MacTargetInfo {
     guard let app = NSWorkspace.shared.frontmostApplication else {
-        return MacTargetInfo(pid: 0, windowId: "", focusControlId: "", processName: "", bundleId: "", windowTitle: "")
+        return MacTargetInfo(pid: 0, windowId: "", focusControlId: "", processName: "", bundleId: "", windowTitle: "", windowBounds: nil)
     }
     let pid = app.processIdentifier
     let bundleId = app.bundleIdentifier ?? ""
@@ -45,17 +46,39 @@ func frontmostTargetInfo() -> MacTargetInfo {
     var windowId = "pid:\(pid)"
     var focusControlId = ""
     var windowTitle = ""
+    var windowBounds: [String: Any]? = nil
 
     if AXIsProcessTrusted() {
         let appElement = AXUIElementCreateApplication(pid)
         var focusedWinRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &focusedWinRef) == .success,
            let winRef = focusedWinRef {
+            let axWin = winRef as! AXUIElement
             windowId = "axwin:\(CFHash(winRef))"
             var titleRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(winRef as! AXUIElement, kAXTitleAttribute as CFString, &titleRef) == .success,
+            if AXUIElementCopyAttributeValue(axWin, kAXTitleAttribute as CFString, &titleRef) == .success,
                let title = titleRef as? String {
                 windowTitle = title
+            }
+            var posRef: CFTypeRef?
+            var sizeRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(axWin, kAXPositionAttribute as CFString, &posRef) == .success,
+               AXUIElementCopyAttributeValue(axWin, kAXSizeAttribute as CFString, &sizeRef) == .success,
+               let posVal = posRef,
+               let sizeVal = sizeRef {
+                var pt = CGPoint.zero
+                var sz = CGSize.zero
+                if AXValueGetValue(posVal as! AXValue, .cgPoint, &pt),
+                   AXValueGetValue(sizeVal as! AXValue, .cgSize, &sz),
+                   sz.width > 0, sz.height > 0 {
+                    windowBounds = [
+                        "x": Int(pt.x),
+                        "y": Int(pt.y),
+                        "width": Int(sz.width),
+                        "height": Int(sz.height),
+                        "coordinateSpace": "dip"
+                    ]
+                }
             }
         }
         var focusedElemRef: CFTypeRef?
@@ -71,7 +94,8 @@ func frontmostTargetInfo() -> MacTargetInfo {
         focusControlId: focusControlId,
         processName: name,
         bundleId: bundleId,
-        windowTitle: windowTitle
+        windowTitle: windowTitle,
+        windowBounds: windowBounds
     )
 }
 
@@ -166,7 +190,7 @@ func eventTapCallback(
             if match.isDown && !state.triggerDown {
                 state.triggerDown = true
                 let info = frontmostTargetInfo()
-                emit([
+                var payload: [String: Any] = [
                     "type": "key",
                     "key": "Trigger",
                     "state": "down",
@@ -176,7 +200,11 @@ func eventTapCallback(
                     "bundleId": info.bundleId,
                     "appName": info.processName,
                     "windowTitle": info.windowTitle
-                ])
+                ]
+                if let bounds = info.windowBounds {
+                    payload["windowBounds"] = bounds
+                }
+                emit(payload)
             } else if !match.isDown && state.triggerDown {
                 state.triggerDown = false
                 let info = frontmostTargetInfo()
@@ -276,17 +304,21 @@ func startStdinReader() {
             case "get_foreground":
                 let requestId = (obj["requestId"] as? String) ?? ""
                 let info = frontmostTargetInfo()
+                var targetDict: [String: Any] = [
+                    "pid": info.pid,
+                    "windowId": info.windowId,
+                    "focusControlId": info.focusControlId,
+                    "processName": info.processName,
+                    "bundleId": info.bundleId,
+                    "windowTitle": info.windowTitle
+                ]
+                if let bounds = info.windowBounds {
+                    targetDict["windowBounds"] = bounds
+                }
                 emit([
                     "type": "foreground",
                     "requestId": requestId,
-                    "target": [
-                        "pid": info.pid,
-                        "windowId": info.windowId,
-                        "focusControlId": info.focusControlId,
-                        "processName": info.processName,
-                        "bundleId": info.bundleId,
-                        "windowTitle": info.windowTitle
-                    ]
+                    "target": targetDict
                 ])
             case "get_clipboard_seq":
                 let requestId = (obj["requestId"] as? String) ?? ""
@@ -316,20 +348,6 @@ func startStdinReader() {
                             "requestId": requestId,
                             "status": "not_sent",
                             "reason": "clipboard_changed"
-                        ])
-                        break
-                    }
-                }
-                if let expectedToken = obj["ownershipToken"] as? String, !expectedToken.isEmpty {
-                    let pType = NSPasteboard.PasteboardType("application/x-keyno-ownership")
-                    let actualToken = NSPasteboard.general.string(forType: pType) ?? ""
-                    if actualToken != expectedToken {
-                        emit([
-                            "type": "ack",
-                            "cmd": "paste",
-                            "requestId": requestId,
-                            "status": "not_sent",
-                            "reason": "clipboard_ownership_mismatch"
                         ])
                         break
                     }

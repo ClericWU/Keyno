@@ -78,6 +78,9 @@ const GetClipboardSequenceNumber = user32.func(
 const GetGUIThreadInfo = user32.func(
   'bool __stdcall GetGUIThreadInfo(uint32 idThread, uint8* pgui)',
 );
+const GetWindowRect = user32.func(
+  'bool __stdcall GetWindowRect(void* hWnd, _Out_ int32* lpRect)',
+);
 
 const GetModuleHandleW = kernel32.func(
   'void* __stdcall GetModuleHandleW(void* lpModuleName)',
@@ -121,6 +124,13 @@ interface Win32TargetInfo {
   focusControlId?: string;
   appName: string;
   windowTitle: string;
+  windowBounds?: {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    coordinateSpace: 'physical';
+  };
 }
 
 function pointerToId(ptr: unknown): string {
@@ -140,11 +150,31 @@ function getForegroundAppInfo(): Win32TargetInfo {
   let focusControlId: string | undefined;
   let appName = '';
   let windowTitle = '';
+  let windowBounds: Win32TargetInfo['windowBounds'];
 
   try {
     const hwnd = GetForegroundWindow();
     if (!hwnd) return { pid, windowId, appName, windowTitle };
     windowId = pointerToId(hwnd);
+
+    try {
+      const rectOut = [0, 0, 0, 0];
+      if (GetWindowRect(hwnd, rectOut)) {
+        const w = rectOut[2] - rectOut[0];
+        const h = rectOut[3] - rectOut[1];
+        if (w > 0 && h > 0) {
+          windowBounds = {
+            x: rectOut[0],
+            y: rectOut[1],
+            width: w,
+            height: h,
+            coordinateSpace: 'physical',
+          };
+        }
+      }
+    } catch {
+      // Best-effort bounds lookup
+    }
 
     const titleBuf = new Uint16Array(256);
     const titleLen = GetWindowTextW(hwnd, titleBuf, titleBuf.length);
@@ -193,7 +223,7 @@ function getForegroundAppInfo(): Win32TargetInfo {
     // Best-effort lookup
   }
 
-  return { pid, windowId, focusControlId, appName, windowTitle };
+  return { pid, windowId, focusControlId, appName, windowTitle, windowBounds };
 }
 
 function matchesExpectedTarget(
@@ -295,6 +325,7 @@ const hookCallback = koffi.register(
                   focusControlId: info.focusControlId,
                   appName: info.appName,
                   windowTitle: info.windowTitle,
+                  windowBounds: info.windowBounds,
                 });
               }
               return 1;
@@ -403,6 +434,7 @@ rl.on('line', (line) => {
           focusControlId: info.focusControlId,
           processName: info.appName,
           windowTitle: info.windowTitle,
+          windowBounds: info.windowBounds,
         },
       });
     } else if (cmd === 'get_clipboard_seq') {

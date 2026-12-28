@@ -4,7 +4,6 @@ import { PasteAttemptResult, PastePerformer, PasteRequest } from '../src/main/br
 import {
   ClipboardAdapter,
   ClipboardInjector,
-  KEYNO_OWNERSHIP_FORMAT,
 } from '../src/main/pipeline/clipboardInjector';
 import { RecoverableResultStore } from '../src/main/recoverableResultStore';
 import { isSameTarget } from '../src/main/targetContext';
@@ -16,7 +15,6 @@ class FakeClipboard implements ClipboardAdapter {
   public html = '';
   public rtf = '';
   public extraFormats: string[] = [];
-  public buffers = new Map<string, Buffer>();
   public seq = 1;
   public throwOnWrite = false;
 
@@ -24,7 +22,6 @@ class FakeClipboard implements ClipboardAdapter {
     this.text = newText;
     this.html = '';
     this.rtf = '';
-    this.buffers.delete(KEYNO_OWNERSHIP_FORMAT);
     this.seq += 1;
   }
 
@@ -33,7 +30,6 @@ class FakeClipboard implements ClipboardAdapter {
     if (this.text) out.push('text/plain');
     if (this.html) out.push('text/html');
     if (this.rtf) out.push('text/rtf');
-    if (this.buffers.has(KEYNO_OWNERSHIP_FORMAT)) out.push(KEYNO_OWNERSHIP_FORMAT);
     return out;
   }
   readText(): string {
@@ -48,9 +44,6 @@ class FakeClipboard implements ClipboardAdapter {
   readImage() {
     return null;
   }
-  readBuffer(format: string): Buffer {
-    return this.buffers.get(format) ?? Buffer.alloc(0);
-  }
   write(data: Electron.Data): void {
     if (this.throwOnWrite) {
       throw new Error('clipboard_write_failed');
@@ -59,11 +52,7 @@ class FakeClipboard implements ClipboardAdapter {
     this.html = data.html ?? '';
     this.rtf = data.rtf ?? '';
     this.extraFormats = [];
-    this.buffers.clear();
     this.seq += 1;
-  }
-  writeBuffer(format: string, buffer: Buffer): void {
-    this.buffers.set(format, Buffer.from(buffer));
   }
   clear(): void {
     if (this.throwOnWrite) {
@@ -73,7 +62,6 @@ class FakeClipboard implements ClipboardAdapter {
     this.html = '';
     this.rtf = '';
     this.extraFormats = [];
-    this.buffers.clear();
     this.seq += 1;
   }
 }
@@ -181,7 +169,7 @@ describe('ClipboardInjector (B03 + B04)', () => {
     const res = await injector.injectText('dictated T', { expectedTarget: targetA });
     expect(res.outcome).toBe('sent');
     expect(pasteCalls).toHaveLength(1);
-    expect(pasteCalls[0].ownershipToken).toBeTruthy();
+    expect(pasteCalls[0].expectedSeq).toBe(2);
     expect(clip.readText()).toBe('original A');
     expect(clip.readHTML()).toBe('<b>original A</b>');
   });
