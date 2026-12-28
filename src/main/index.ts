@@ -99,6 +99,7 @@ function applyLaunchAtStartup(enabled: boolean): void {
 function getRuntimeStatus(): RuntimeStatus {
   const asrStatus = asrEngine.getStatus();
   return {
+    appVersion: app.getVersion(),
     platform: getPlatformId(),
     phase: stateMachine.getPhase(),
     paused,
@@ -732,6 +733,10 @@ function registerIpcHandlers(): void {
       await shell.openExternal(url);
     },
   );
+
+  ipcMain.handle('dashboard:open-releases', async () => {
+    await shell.openExternal('https://github.com/ClericWU/Keyno/releases');
+  });
 }
 
 function bootstrap(): void {

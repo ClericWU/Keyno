@@ -12,6 +12,9 @@ declare global {
   }
 }
 
+const appVersionBadge = document.getElementById('app-version-badge') as HTMLSpanElement;
+const footerVersionText = document.getElementById('footer-version-text') as HTMLSpanElement;
+const btnOpenReleases = document.getElementById('btn-open-releases') as HTMLButtonElement;
 const headerSubtitle = document.getElementById('header-subtitle') as HTMLParagraphElement;
 const conflictBanner = document.getElementById('conflict-banner') as HTMLDivElement;
 
@@ -139,6 +142,12 @@ function render(snapshot: DashboardSnapshot): void {
   const { status, settings, history } = snapshot;
   const isMac = status.platform === 'darwin';
   const triggerName = snapshot.triggerLabel || (isMac ? formatMacKey(settings.macTriggerKey) : 'RightAlt');
+
+  if (status.appVersion) {
+    appVersionBadge.textContent = `v${status.appVersion}`;
+    appVersionBadge.classList.remove('hidden');
+    footerVersionText.textContent = `Keyno v${status.appVersion} · 100% 本地离线运行，零后台联网`;
+  }
 
   headerSubtitle.textContent = `100% 本地离线语音精修输入 · 主口述键 ${triggerName}（短按免提 / 长按松手即发 / Esc 取消）`;
   wizardHotkeyDesc.textContent = `按住 ${triggerName} 说话、松手自动上屏（按住口述）；轻按一下锁定持续录音，再按一下结束（免提长录）；录音中按 Esc 随时取消。`;
@@ -781,6 +790,10 @@ document.addEventListener('visibilitychange', () => {
 
 navigator.mediaDevices?.addEventListener?.('devicechange', () => {
   void refreshAudioDevices();
+});
+
+btnOpenReleases.addEventListener('click', () => {
+  void window.keynoDashboard.openExternalReleases?.();
 });
 
 window.keynoDashboard.onSnapshot((snapshot) => render(snapshot));

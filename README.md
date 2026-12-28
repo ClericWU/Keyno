@@ -17,8 +17,9 @@ Speak naturally with pauses, filler words, and mid-sentence self-corrections —
   - Guided in-app onboarding wizard to install Ollama and pull a local polishing model (`Qwen3-4B` standard or `Qwen2.5-1.5B` lightweight).
   - Removes filler words, resolves mid-sentence self-corrections, preserves code-switching and technical identifiers, and resists instruction hijacking.
   - Supports **Offline-Only Mode** (basic filler cleanup without running an LLM) for thin-and-light laptops without dedicated GPUs.
-- **Context-Aware Style Profiles & Personal Lexicon**: Automatically adapts punctuation and tone between chat apps (Slack, Discord, WeChat, Feishu, Messages, etc.) and editors/documents, while respecting your custom vocabulary.
-- **Zero-Idle VRAM Footprint**: Warms up the local polishing model asynchronously while you speak and automatically unloads it after 15 minutes of inactivity (configurable in the tray/dashboard).
+- **Context-Aware Style Profiles & Personal Lexicon**: Automatically adapts punctuation and tone between chat apps (Slack, Discord, WeChat, Feishu, Messages, etc.) and editors/documents, while respecting your custom vocabulary and offline alias rules.
+- **Multi-Monitor HUD & Safe Clipboard Injection**: Recording HUD automatically follows the monitor of your active target window, while clipboard injection preserves your existing clipboard contents and keeps the latest dictation result recoverable in case focus shifts.
+- **Non-Blocking ASR Worker & Privacy Controls**: Speech recognition runs in an isolated worker process to keep the UI responsive, with optional history persistence and zero-idle VRAM unloading (15 minutes by default).
 
 ---
 
@@ -27,9 +28,11 @@ Speak naturally with pauses, filler words, and mid-sentence self-corrections —
 Download the latest installer from [GitHub Releases](https://github.com/ClericWU/Keyno/releases):
 
 ### Windows (x64)
-1. Download `Keyno-Setup-x.x.x.exe` and run the installer.
-2. On first launch, Keyno opens the setup dashboard where you can either configure local Ollama polishing with one click or skip straight to Offline-Only Mode.
-3. Press `Right Alt` anywhere to start dictating.
+- **Microsoft Store (Recommended for Windows 11 with Smart App Control)**: Install directly from the Microsoft Store once published (signed by Microsoft Store).
+- **Direct Installer (Windows 10 / 11)**:
+  1. Download `Keyno-Setup-x.x.x.exe` and run the installer (if SmartScreen appears, click **More info → Run anyway**).
+  2. On first launch, Keyno opens the setup dashboard where you can either configure local Ollama polishing with one click or skip straight to Offline-Only Mode.
+  3. Press `Right Alt` anywhere to start dictating.
 
 ### macOS (Apple Silicon — M1 / M2 / M3 / M4)
 1. Download `Keyno-x.x.x-arm64.dmg` and drag **Keyno** into your **Applications** folder.
@@ -55,8 +58,9 @@ npm test               # Runs deterministic unit tests
 ### Packaging
 
 ```bash
-npm run dist:win  # Build Windows x64 NSIS installer (release/Keyno-Setup-*.exe)
-npm run dist:mac  # Build macOS arm64 DMG on macOS (release/Keyno-*-arm64.dmg)
+npm run dist:win   # Build Windows x64 NSIS installer (release/Keyno-Setup-*.exe)
+npm run dist:msix  # Build Microsoft Store APPX/MSIX package (release/Keyno-*-x64.appx)
+npm run dist:mac   # Build macOS arm64 DMG on macOS (release/Keyno-*-arm64.dmg)
 ```
 
 ---

@@ -157,6 +157,7 @@ export interface KeynoSettings {
 }
 
 export interface RuntimeStatus {
+  appVersion?: string;
   platform: PlatformId;
   phase: DictationPhase;
   paused: boolean;
@@ -231,6 +232,7 @@ export interface DashboardBridgeApi {
   cancelSetup: () => Promise<void>;
   completeOnboarding: (mode: PolishingMode) => Promise<DashboardSnapshot>;
   openMacPermissionSettings: (pane: 'accessibility' | 'microphone') => Promise<void>;
+  openExternalReleases?: () => Promise<void>;
 }
 
 export const DEFAULT_SETTINGS: KeynoSettings = {

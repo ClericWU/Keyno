@@ -40,6 +40,7 @@ const api: DashboardBridgeApi = {
     ipcRenderer.invoke('dashboard:complete-onboarding', mode),
   openMacPermissionSettings: (pane: 'accessibility' | 'microphone') =>
     ipcRenderer.invoke('dashboard:open-mac-permission-settings', pane),
+  openExternalReleases: () => ipcRenderer.invoke('dashboard:open-releases'),
 };
 
 contextBridge.exposeInMainWorld('keynoDashboard', api);

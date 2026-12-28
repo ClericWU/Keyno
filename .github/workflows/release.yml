@@ -2,22 +2,20 @@ name: Build & Release Keyno (Windows + macOS)
 
 on:
   workflow_dispatch:
-    inputs:
-      allow_unsigned:
-        description: 'Allow unsigned Windows test artifact (never published to GitHub Releases)'
-        required: false
-        default: false
-        type: boolean
   push:
     tags:
       - 'v*'
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: write
 
 jobs:
   build-windows:
-    name: Build Windows Installer (x64 NSIS)
+    name: Build Windows Installers (x64 NSIS + Store MSIX)
     runs-on: windows-latest
     outputs:
       signed: ${{ steps.check-signpath.outputs.enabled }}
@@ -41,33 +39,28 @@ jobs:
       - name: Build Windows NSIS installer
         run: npm run dist:win
 
-      - name: Upload unsigned Windows installer
+      - name: Build Microsoft Store APPX/MSIX package
+        run: npm run dist:msix
+
+      - name: Upload unsigned Windows NSIS installer
         id: upload-unsigned
         uses: actions/upload-artifact@v4
         with:
           name: keyno-windows-x64-unsigned
           path: release/Keyno-Setup-*.exe
 
-      - name: Check SignPath configuration
+      - name: Check optional SignPath configuration
         id: check-signpath
         shell: pwsh
         env:
           SIGNPATH_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
           SIGNPATH_ORG: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
-          IS_TAG_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push' }}
-          ALLOW_UNSIGNED: ${{ inputs.allow_unsigned == true }}
         run: |
           if ($env:SIGNPATH_TOKEN -and $env:SIGNPATH_ORG) {
             "enabled=true" >> $env:GITHUB_OUTPUT
-          } elseif ($env:IS_TAG_RELEASE -eq 'true') {
-            Write-Error "Official tag release requires SignPath signing configuration (SIGNPATH_API_TOKEN & SIGNPATH_ORGANIZATION_ID)."
-            exit 1
-          } elseif ($env:ALLOW_UNSIGNED -eq 'true') {
-            Write-Warning "Running unsigned Windows test build (workflow_dispatch allow_unsigned=true). Will NOT publish to GitHub Releases."
-            "enabled=false" >> $env:GITHUB_OUTPUT
           } else {
-            Write-Error "SignPath configuration missing. Pass allow_unsigned=true on workflow_dispatch to produce an unsigned test artifact."
-            exit 1
+            Write-Warning "SignPath credentials not configured; producing unsigned NSIS installer alongside Microsoft Store APPX package."
+            "enabled=false" >> $env:GITHUB_OUTPUT
           }
 
       - name: Submit signing request to SignPath.io
@@ -82,7 +75,7 @@ jobs:
           wait-for-completion: true
           output-artifact-directory: release/signed
 
-      - name: Verify final Windows installer (signature, checksum, unpacked worker & model)
+      - name: Verify final Windows installers (checksum, unpacked worker & model)
         shell: pwsh
         env:
           SIGNED: ${{ steps.check-signpath.outputs.enabled }}
@@ -102,23 +95,28 @@ jobs:
           }
           node @verifyArgs
 
-      - name: Upload final signed Windows installer
-        if: steps.check-signpath.outputs.enabled == 'true'
+          $appx = Get-ChildItem -Path release -Filter "Keyno-*-x64.appx" | Select-Object -First 1
+          if (-not $appx) {
+            Write-Error "Expected Microsoft Store APPX package not found."
+            exit 1
+          }
+          node scripts/verify-release-artifact.mjs --artifact $appx.FullName --checksum-out "$($appx.FullName).sha256"
+
+      - name: Upload final Windows NSIS installer
         uses: actions/upload-artifact@v4
         with:
           name: keyno-windows-x64
           path: |
-            release/signed/*.exe
-            release/signed/*.sha256
+            ${{ steps.check-signpath.outputs.enabled == 'true' && 'release/signed/*.exe' || 'release/Keyno-Setup-*.exe' }}
+            ${{ steps.check-signpath.outputs.enabled == 'true' && 'release/signed/*.sha256' || 'release/Keyno-Setup-*.sha256' }}
 
-      - name: Upload unsigned Windows test artifact (NOT for release)
-        if: steps.check-signpath.outputs.enabled != 'true'
+      - name: Upload Microsoft Store APPX package
         uses: actions/upload-artifact@v4
         with:
-          name: keyno-windows-x64-unsigned-test
+          name: keyno-windows-x64-msix
           path: |
-            release/Keyno-Setup-*.exe
-            release/Keyno-Setup-*.sha256
+            release/Keyno-*-x64.appx
+            release/Keyno-*-x64.appx.sha256
 
   build-macos:
     name: Build macOS Installer (Apple Silicon arm64 DMG)
@@ -160,8 +158,7 @@ jobs:
             release/*.sha256
 
   publish-release:
-    # Strictly publish ONLY on tag push events with verified signed Windows artifact
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.build-windows.outputs.signed == 'true'
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [build-windows, build-macos]
     runs-on: ubuntu-latest
     steps:
@@ -178,12 +175,12 @@ jobs:
             artifacts/keyno-macos-arm64/*.dmg
             artifacts/keyno-macos-arm64/*.sha256
           body: |
-            ## Keyno 安装说明
+            ## Keyno Installation
 
-            - **Windows (x64 · 已签名)**：下载 `Keyno-Setup-*.exe` 双击安装（附 `.sha256` 校验和）。
-              *(Free code signing provided by SignPath.io, certificate by SignPath Foundation; verified via Authenticode before release.)*
-            - **macOS (Apple Silicon M1/M2/M3/M4 · 未签名测试/社区构建)**：下载 `Keyno-*-arm64.dmg` 将 Keyno 拖入「应用程序」文件夹（附 `.sha256` 校验和）。当前版本未配置 Apple Developer ID 签名，首次打开前请在终端执行一次：
+            - **Windows 11 (Smart App Control enabled)**: Install via **Microsoft Store** (signed by Microsoft Store).
+            - **Windows 10 / 11 (Direct Installer)**: Download `Keyno-Setup-*.exe` (with `.sha256` checksum) and run the installer. If Windows SmartScreen appears, click **More info → Run anyway**.
+            - **macOS (Apple Silicon M1/M2/M3/M4)**: Download `Keyno-*-arm64.dmg` (with `.sha256` checksum) and drag **Keyno** into **Applications**. Before first launch, run once in Terminal:
               ```bash
               xattr -cr /Applications/Keyno.app
               ```
-              打开后按应用内向导授予「辅助功能」与「麦克风」权限即可使用（默认热键 `Fn` 地球键，可在设置中切换为右 Option / 右 Command）。
+              Then launch Keyno and grant **Accessibility** and **Microphone** permissions in the in-app wizard (default hotkey: `Fn` Globe key; switchable to `Right Option` / `Right Command`).
