@@ -46,6 +46,8 @@ describe('Dashboard F2 mic self-test isolation (compiled dashboard.js)', () => {
     const lateTrackStop = vi.fn();
     const selfTestActiveCalls: boolean[] = [];
     const copyTextSpy = vi.fn();
+    const enumerateDevicesSpy = vi.fn(async () => []);
+    const mediaAddEventListenerSpy = vi.fn();
 
     const snapshot = {
       settings: { ...DEFAULT_SETTINGS, onboardingCompleted: false },
@@ -85,8 +87,8 @@ describe('Dashboard F2 mic self-test isolation (compiled dashboard.js)', () => {
       },
       navigator: {
         mediaDevices: {
-          enumerateDevices: async () => [],
-          addEventListener: vi.fn(),
+          enumerateDevices: enumerateDevicesSpy,
+          addEventListener: mediaAddEventListenerSpy,
           getUserMedia: () =>
             new Promise((resolve) => {
               resolveGum = resolve;
@@ -145,9 +147,15 @@ describe('Dashboard F2 mic self-test isolation (compiled dashboard.js)', () => {
     vm.runInNewContext(code, sandbox);
     await new Promise((r) => setTimeout(r, 0));
 
+    // Startup must NOT enumerate media devices or subscribe to devicechange
+    // (avoids Windows MSIX camera permission prompt on launch)
+    expect(enumerateDevicesSpy).not.toHaveBeenCalled();
+    expect(mediaAddEventListenerSpy).not.toHaveBeenCalled();
+
     // Start mic self-test, then close wizard BEFORE getUserMedia resolves
     const btnMicTest = getEl('btn-mic-test') as { _trigger: (ev: string) => void };
     const btnCloseWizard = getEl('btn-close-wizard') as { _trigger: (ev: string) => void };
+    const btnRefreshMics = getEl('btn-refresh-mics') as { _trigger: (ev: string) => void };
 
     btnMicTest._trigger('click');
     await new Promise((r) => setTimeout(r, 0));
@@ -162,5 +170,11 @@ describe('Dashboard F2 mic self-test isolation (compiled dashboard.js)', () => {
 
     expect(lateTrackStop).toHaveBeenCalledTimes(1);
     expect(copyTextSpy).not.toHaveBeenCalled();
+    expect(enumerateDevicesSpy).not.toHaveBeenCalled();
+
+    // Explicit user click on refresh button triggers on-demand enumeration
+    btnRefreshMics._trigger('click');
+    await new Promise((r) => setTimeout(r, 0));
+    expect(enumerateDevicesSpy).toHaveBeenCalledTimes(1);
   });
 });

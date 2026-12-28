@@ -28,6 +28,10 @@ import {
   DictationSessionCoordinator,
 } from './dictationSession';
 import { computeHudBounds } from './hudPosition';
+import {
+  isAudioOnlyMediaPermissionCheck,
+  isAudioOnlyMediaPermissionRequest,
+} from './mediaPermissions';
 import { OllamaManager } from './ollamaManager';
 import { AsrWorkerClient } from './pipeline/asrWorkerClient';
 import { ClipboardInjector } from './pipeline/clipboardInjector';
@@ -761,13 +765,25 @@ function bootstrap(): void {
       mainDir: __dirname,
     });
 
-    // B06 + F2: Grant audio-only media permission to trusted local HUD,
-    // and to dashboardWindow ONLY while explicit mic self-test is active.
+    // B06 + F2 + MSIX privacy: Deny camera/video checks at the session level,
+    // and grant audio-only media permission strictly to trusted local windows.
+    session.defaultSession.setPermissionCheckHandler((wc, permission, _origin, details) => {
+      const isTrustedWindow = Boolean(
+        wc &&
+          ((hudWindow && !hudWindow.isDestroyed() && wc === hudWindow.webContents) ||
+            (dashboardWindow && !dashboardWindow.isDestroyed() && wc === dashboardWindow.webContents)),
+      );
+      const url = wc?.getURL() || '';
+      const mediaType = (details as { mediaType?: string } | undefined)?.mediaType;
+      return isAudioOnlyMediaPermissionCheck({
+        permission,
+        mediaType,
+        url,
+        isTrustedWindow,
+      });
+    });
+
     session.defaultSession.setPermissionRequestHandler((wc, permission, callback, details) => {
-      if (permission !== 'media') {
-        callback(false);
-        return;
-      }
       const isTrustedHud = Boolean(hudWindow && !hudWindow.isDestroyed() && wc === hudWindow.webContents);
       const isTrustedSelfTest = Boolean(
         micSelfTestActive &&
@@ -777,8 +793,14 @@ function bootstrap(): void {
       );
       const url = wc.getURL() || '';
       const mediaTypes = (details as { mediaTypes?: string[] } | undefined)?.mediaTypes;
-      const isAudioOnly = !mediaTypes || (mediaTypes.length > 0 && mediaTypes.every((t) => t === 'audio'));
-      callback((isTrustedHud || isTrustedSelfTest) && url.startsWith('file://') && isAudioOnly);
+      callback(
+        isAudioOnlyMediaPermissionRequest({
+          permission,
+          mediaTypes,
+          url,
+          isTrustedWindow: isTrustedHud || isTrustedSelfTest,
+        }),
+      );
     });
 
     store = new LocalStore(app.getPath('userData'));

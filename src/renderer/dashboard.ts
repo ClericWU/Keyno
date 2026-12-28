@@ -64,6 +64,7 @@ const selectMacKey = document.getElementById('select-mac-key') as HTMLSelectElem
 const selectAudioDevice = document.getElementById('select-audio-device') as HTMLSelectElement;
 const selectWizardMic = document.getElementById('select-wizard-mic') as HTMLSelectElement;
 const btnRefreshMics = document.getElementById('btn-refresh-mics') as HTMLButtonElement;
+const btnRefreshMicsSettings = document.getElementById('btn-refresh-mics-settings') as HTMLButtonElement | null;
 const btnMicTest = document.getElementById('btn-mic-test') as HTMLButtonElement;
 const micLevelFill = document.getElementById('mic-level-fill') as HTMLDivElement;
 const micTestPreview = document.getElementById('mic-test-preview') as HTMLDivElement;
@@ -243,6 +244,7 @@ function render(snapshot: DashboardSnapshot): void {
   selectVram.value = settings.vramPolicy;
   prefMacKeyWrap.classList.toggle('hidden', !isMac);
   selectMacKey.value = settings.macTriggerKey;
+  syncAudioDeviceSelectValue(settings.audioInputDeviceId ?? '');
   chkAutoStyle.checked = settings.autoStyleProfile;
   chkStartup.checked = settings.launchAtStartup;
   chkSaveHistory.checked = settings.saveHistory !== false;
@@ -662,6 +664,20 @@ function stopMicSelfTest(discard = false): void {
   }
 }
 
+function syncAudioDeviceSelectValue(selectedId: string): void {
+  for (const sel of [selectWizardMic, selectAudioDevice]) {
+    if (!sel) continue;
+    const opts = Array.from(sel.options ?? []);
+    if (selectedId && !opts.some((o) => o.value === selectedId)) {
+      const opt = document.createElement('option');
+      opt.value = selectedId;
+      opt.textContent = `已保存的麦克风 (${selectedId.slice(0, 8)})`;
+      sel.appendChild(opt);
+    }
+    sel.value = selectedId;
+  }
+}
+
 async function refreshAudioDevices(): Promise<void> {
   if (!navigator.mediaDevices?.enumerateDevices) return;
   try {
@@ -752,7 +768,6 @@ async function toggleMicSelfTest(): Promise<void> {
     micTestRunning = true;
     btnMicTest.textContent = '结束试说并转写';
     micTestPreview.textContent = '正在收音，请说一句话，说完点击「结束试说并转写」…';
-    void refreshAudioDevices();
   } catch (err) {
     if (localStream) {
       for (const t of localStream.getTracks()) t.stop();
@@ -768,6 +783,10 @@ btnRefreshMics.addEventListener('click', () => {
   void refreshAudioDevices();
 });
 
+btnRefreshMicsSettings?.addEventListener('click', () => {
+  void refreshAudioDevices();
+});
+
 btnMicTest.addEventListener('click', () => {
   void toggleMicSelfTest();
 });
@@ -777,7 +796,6 @@ for (const sel of [selectWizardMic, selectAudioDevice]) {
     const deviceId = sel.value || null;
     void window.keynoDashboard.updateSettings({ audioInputDeviceId: deviceId }).then((snap) => {
       render(snap);
-      void refreshAudioDevices();
     });
   });
 }
@@ -788,10 +806,6 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 
-navigator.mediaDevices?.addEventListener?.('devicechange', () => {
-  void refreshAudioDevices();
-});
-
 btnOpenReleases.addEventListener('click', () => {
   void window.keynoDashboard.openExternalReleases?.();
 });
@@ -800,5 +814,4 @@ window.keynoDashboard.onSnapshot((snapshot) => render(snapshot));
 window.keynoDashboard.onSetupProgress((progress) => renderSetupProgress(progress));
 void window.keynoDashboard.getSnapshot().then((snap) => {
   render(snap);
-  void refreshAudioDevices();
 });
