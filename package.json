@@ -1,6 +1,6 @@
 {
   "name": "keyno",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "100% local offline voice dictation and utterance polishing tool for Windows & macOS (Apple Silicon)",
   "private": true,
   "main": "dist/main/index.js",
