@@ -7,6 +7,7 @@ import {
   RuntimeStatus,
   VramPolicy,
 } from '../shared/types';
+import { renderKeynoEmblemBgra, TRAY_PALETTES, TrayIconPalette } from './trayIcon';
 
 export interface TrayControllerHandlers {
   onOpenDashboard: () => void;
@@ -19,45 +20,21 @@ export interface TrayControllerHandlers {
   onQuit: () => void;
 }
 
-function createCircleIcon(r: number, g: number, b: number): NativeImage {
-  const size = 16;
-  const buf = Buffer.alloc(size * size * 4);
-  const cx = 7.5;
-  const cy = 7.5;
-  const outerR = 6.5;
-  const innerR = 2.6;
-
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      const dx = x - cx;
-      const dy = y - cy;
-      const dist = Math.sqrt(dx * dx + dy * dy);
-      const offset = (y * size + x) * 4;
-
-      if (dist <= outerR) {
-        const isInner = dist <= innerR;
-        // BGRA format for Electron nativeImage.createFromBitmap
-        buf[offset] = isInner ? 255 : b;
-        buf[offset + 1] = isInner ? 255 : g;
-        buf[offset + 2] = isInner ? 255 : r;
-        buf[offset + 3] = 255;
-      } else {
-        buf[offset] = 0;
-        buf[offset + 1] = 0;
-        buf[offset + 2] = 0;
-        buf[offset + 3] = 0;
-      }
-    }
-  }
-
-  return nativeImage.createFromBitmap(buf, { width: size, height: size });
+function createTrayEmblemIcon(palette: TrayIconPalette): NativeImage {
+  const size = 32;
+  const buf = renderKeynoEmblemBgra(size, palette);
+  return nativeImage.createFromBitmap(buf, {
+    width: size,
+    height: size,
+    scaleFactor: 2,
+  });
 }
 
 export class TrayController {
   private tray: Tray | null = null;
-  private readonly idleIcon = createCircleIcon(16, 185, 129); // Emerald
-  private readonly recordingIcon = createCircleIcon(239, 68, 68); // Red
-  private readonly pausedIcon = createCircleIcon(148, 163, 184); // Slate
+  private readonly idleIcon = createTrayEmblemIcon(TRAY_PALETTES.idle);
+  private readonly recordingIcon = createTrayEmblemIcon(TRAY_PALETTES.recording);
+  private readonly pausedIcon = createTrayEmblemIcon(TRAY_PALETTES.paused);
 
   constructor(private readonly handlers: TrayControllerHandlers) {}
 
